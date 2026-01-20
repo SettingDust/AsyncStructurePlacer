@@ -163,6 +163,8 @@ dependencyResolutionManagement.versionCatalogs.create("catalog") {
             loader("neoforge") { version(VersionFormatter.plusLoader) }
         }
     }
+
+    library("kotlinx-coroutines-core", "org.jetbrains.kotlinx", "kotlinx-coroutines-core").version("1.10.2")
 }
 
 plugins {

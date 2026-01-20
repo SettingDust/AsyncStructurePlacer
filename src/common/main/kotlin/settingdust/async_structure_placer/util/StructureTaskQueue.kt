@@ -1,0 +1,270 @@
+package settingdust.async_structure_placer.util
+
+import kotlinx.coroutines.*
+import net.minecraft.core.RegistryAccess
+import net.minecraft.core.registries.Registries
+import net.minecraft.nbt.CompoundTag
+import net.minecraft.nbt.ListTag
+import net.minecraft.nbt.Tag
+import net.minecraft.resources.ResourceLocation
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.world.level.ChunkPos
+import net.minecraft.world.level.chunk.ChunkAccess
+import net.minecraft.world.level.chunk.ChunkGenerator
+import net.minecraft.world.level.chunk.ChunkGeneratorStructureState
+import net.minecraft.world.level.levelgen.RandomState
+import net.minecraft.world.level.levelgen.structure.Structure
+import net.minecraft.world.level.levelgen.structure.StructureStart
+import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
+import java.util.concurrent.ConcurrentHashMap
+import java.util.function.Supplier
+import kotlin.math.abs
+
+object StructureTaskQueue {
+    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private val tasks =
+        ConcurrentHashMap<ResourceLocation, ConcurrentHashMap<Pair<Structure, ChunkPos>, Deferred<StructureStart>>>()
+    private val dirtyCallbacks = ConcurrentHashMap<ResourceLocation, () -> Unit>()
+
+    @JvmStatic
+    fun registerDirtyCallback(dimension: ResourceLocation, callback: () -> Unit) {
+        dirtyCallbacks[dimension] = callback
+    }
+
+    private fun markDirty(dimension: ResourceLocation) {
+        dirtyCallbacks[dimension]?.invoke()
+    }
+
+    @JvmStatic
+    fun queuePrediction(
+        level: ServerLevel,
+        generator: ChunkGenerator,
+        state: ChunkGeneratorStructureState,
+        randomState: RandomState,
+        seed: Long,
+        minChunkX: Int,
+        minChunkZ: Int,
+        maxChunkX: Int,
+        maxChunkZ: Int,
+        registryAccess: RegistryAccess,
+        structureTemplateManager: StructureTemplateManager,
+        chunk: ChunkAccess
+    ) {
+        val dimension = level.dimension().location()
+        scope.launch {
+            val predictions = StructurePredictor.predictStructuresInRectAsync(
+                generator, state, randomState, seed, minChunkX, minChunkZ, maxChunkX, maxChunkZ, true
+            )
+            val structureRegistry = registryAccess.registryOrThrow(Registries.STRUCTURE)
+            for (info in predictions) {
+                val chunkPos = ChunkPos(info.pos)
+                val structure = structureRegistry.get(info.id) ?: continue
+                val deferred = getOrStart(dimension, structure, chunkPos) {
+                    structure.generate(
+                        registryAccess,
+                        generator,
+                        generator.biomeSource,
+                        randomState,
+                        structureTemplateManager,
+                        seed,
+                        chunkPos,
+                        0,
+                        chunk,
+                        { structure.biomes().contains(it) }
+                    )
+                }
+
+                launch {
+                    val start = deferred.await()
+                    if (start != null && start.isValid) {
+                        MinecraftAdapter.touchStructureStarts(level, chunkPos)
+                        // Replace placeholder if exists
+                        level.server.execute {
+                            val chunk = MinecraftAdapter.getStructureStartsChunk(level, chunkPos)
+                            chunk?.setStartForStructure(structure, start)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @JvmStatic
+    fun getOrStart(
+        dimension: ResourceLocation,
+        structure: Structure,
+        pos: ChunkPos,
+        factory: suspend () -> StructureStart
+    ): Deferred<StructureStart> {
+        val dimensionTasks = tasks.getOrPut(dimension) { ConcurrentHashMap() }
+        var newlyAdded = false
+        val deferred = dimensionTasks.getOrPut(structure to pos) {
+            newlyAdded = true
+            scope.async {
+                try {
+                    val start = factory()
+                    if (start.isValid) markDirty(dimension)
+                    start
+                } catch (e: Exception) {
+                    StructureStart.INVALID_START
+                }
+            }
+        }
+        if (newlyAdded) markDirty(dimension)
+        return deferred
+    }
+
+    @JvmStatic
+    fun getOrStartJava(
+        dimension: ResourceLocation,
+        structure: Structure,
+        pos: ChunkPos,
+        factory: Supplier<StructureStart>
+    ): Deferred<StructureStart> {
+        val dimensionTasks = tasks.getOrPut(dimension) { ConcurrentHashMap() }
+        var newlyAdded = false
+        val deferred = dimensionTasks.getOrPut(structure to pos) {
+            newlyAdded = true
+            scope.async {
+                try {
+                    val start = factory.get()
+                    if (start != null && start.isValid) markDirty(dimension)
+                    start
+                } catch (e: Exception) {
+                    StructureStart.INVALID_START
+                }
+            }
+        }
+        if (newlyAdded) markDirty(dimension)
+        return deferred
+    }
+
+    @JvmStatic
+    fun get(dimension: ResourceLocation, structure: Structure, pos: ChunkPos): Deferred<StructureStart>? =
+        tasks[dimension]?.get(structure to pos)
+
+    @JvmStatic
+    fun remove(dimension: ResourceLocation, structure: Structure, pos: ChunkPos) {
+        if (tasks[dimension]?.remove(structure to pos) != null) {
+            markDirty(dimension)
+        }
+    }
+
+    @JvmStatic
+    fun cleanup(dimension: ResourceLocation, currentChunk: ChunkPos, radius: Int) {
+        val dimensionTasks = tasks[dimension] ?: return
+        val removed = dimensionTasks.keys.removeIf { (_, pos) ->
+            abs(pos.x - currentChunk.x) > radius || abs(pos.z - currentChunk.z) > radius
+        }
+        if (removed) markDirty(dimension)
+    }
+
+    @JvmStatic
+    fun save(dimension: ResourceLocation, context: StructurePieceSerializationContext): CompoundTag {
+        val tag = CompoundTag()
+        val list = ListTag()
+        val dimensionTasks = tasks[dimension] ?: return tag
+        val structureRegistry = context.registryAccess().registryOrThrow(Registries.STRUCTURE)
+
+        for (taskEntry in dimensionTasks.entries) {
+            val key = taskEntry.key
+            val structure = key.first
+            val pos = key.second
+            val deferred = taskEntry.value
+
+            val entry = CompoundTag()
+            val structureId = structureRegistry.getKey(structure) ?: continue
+            entry.putString("id", structureId.toString())
+            entry.putInt("x", pos.x)
+            entry.putInt("z", pos.z)
+
+            if (deferred.isCompleted) {
+                val start = runBlocking { deferred.await() }
+                if (start != null && start.isValid) {
+                    entry.put("data", start.createTag(context, pos))
+                    entry.putBoolean("completed", true)
+                } else continue
+            } else {
+                entry.putBoolean("completed", false)
+            }
+            list.add(entry)
+        }
+        tag.put("tasks", list)
+        return tag
+    }
+
+    @JvmStatic
+    fun load(
+        dimension: ResourceLocation,
+        context: StructurePieceSerializationContext,
+        tag: CompoundTag,
+        level: ServerLevel,
+        generator: ChunkGenerator,
+        structureTemplateManager: StructureTemplateManager
+    ) {
+        val list = tag.getList("tasks", Tag.TAG_COMPOUND.toInt())
+        val dimensionTasks = tasks.getOrPut(dimension) { ConcurrentHashMap() }
+        val structureRegistry = context.registryAccess().registryOrThrow(Registries.STRUCTURE)
+        val seed = level.seed
+
+        for (i in 0 until list.size) {
+            val entry = list.getCompound(i)
+            val structureId = ResourceLocation.tryParse(entry.getString("id")) ?: continue
+            val structure = structureRegistry.get(structureId) ?: continue
+            val pos = ChunkPos(entry.getInt("x"), entry.getInt("z"))
+
+            if (entry.getBoolean("completed")) {
+                val data = entry.getCompound("data")
+                val start = StructureStart.loadStaticStart(context, data, seed)
+                if (start != null && start.isValid) {
+                    dimensionTasks[structure to pos] = CompletableDeferred(start)
+                }
+            } else {
+                // 如果之前没完成，重启后重新开始生成
+                getOrStart(dimension, structure, pos) {
+                    structure.generate(
+                        context.registryAccess(),
+                        generator,
+                        generator.biomeSource,
+                        MinecraftAdapter.getRandomState(level),
+                        structureTemplateManager,
+                        seed,
+                        pos,
+                        0,
+                        MinecraftAdapter.getEmptyChunk(level, pos)!!,
+                        { structure.biomes().contains(it) }
+                    )
+                }
+            }
+        }
+    }
+
+    @JvmStatic
+    fun createPlaceholder(structure: Structure, pos: ChunkPos): StructureStart {
+        return MinecraftAdapter.createPlaceholder(structure, pos)
+    }
+
+    @JvmStatic
+    fun replacePlaceholders(level: ServerLevel, chunk: ChunkAccess) {
+        val dimension = level.dimension().location()
+        val dimensionTasks = tasks[dimension] ?: return
+        MinecraftAdapter.replacePlaceholders(level, chunk, dimensionTasks)
+    }
+
+    @JvmStatic
+    fun awaitAll(dimension: ResourceLocation, currentChunk: ChunkPos, radius: Int) {
+        val dimensionTasks = tasks[dimension] ?: return
+        val tasksToWait = dimensionTasks.filter { (key, _) ->
+            val pos = key.second
+            abs(pos.x - currentChunk.x) <= radius && abs(pos.z - currentChunk.z) <= radius
+        }.values
+
+        runBlocking {
+            tasksToWait.forEach { it.await() }
+        }
+    }
+
+    @JvmStatic
+    fun <T> await(deferred: Deferred<T>): T = runBlocking { deferred.await() }
+}

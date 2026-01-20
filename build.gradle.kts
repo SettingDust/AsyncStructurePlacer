@@ -113,6 +113,7 @@ dependencies {
             compatibilityRules.add(MinecraftModLoaderCompatibilityRule::class)
         }
     }
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
 }
 
 val containerTasks = mutableSetOf<TaskProvider<out Jar>>()
@@ -142,20 +143,21 @@ cloche {
     }
 
     common {
-        // mixins.from(file("src/common/main/resources/$id.mixins.json"))
-        // accessWideners.from(file("src/common/main/resources/$id.accessWidener"))
+        mixins.from(file("src/common/main/resources/$id.mixins.json"))
+        accessWideners.from(file("src/common/main/resources/$id.accessWidener"))
 
         dependencies {
             compileOnly("org.spongepowered:mixin:0.8.7")
+            compileOnly(catalog.mixinextras.common)
         }
     }
 
     val commons = mapOf(
         "1.20.1" to common("common:1.20.1") {
-            // mixins.from("src/common/1.20.1/main/resources/$id.1_20.mixins.json")
+            mixins.from("src/common/1.20.1/main/resources/$id.1_20.mixins.json")
         },
         "1.21.1" to common("common:1.21.1") {
-            // mixins.from("src/common/1.21.1/main/resources/$id.1_21.mixins.json")
+            mixins.from("src/common/1.21.1/main/resources/$id.1_21.mixins.json")
         },
     )
 
@@ -166,6 +168,8 @@ cloche {
 
         val fabric1201 = fabric("fabric:1.20.1") {
             minecraftVersion = "1.20.1"
+
+            runs { client() }
 
             metadata {
                 dependency {
@@ -523,6 +527,10 @@ cloche {
                     else -> throw IllegalArgumentException("Unsupported minecraft version $it")
                 }
             })
+        }
+
+        dependencies {
+            implementation(catalog.kotlinx.coroutines.core)
         }
     }
 }

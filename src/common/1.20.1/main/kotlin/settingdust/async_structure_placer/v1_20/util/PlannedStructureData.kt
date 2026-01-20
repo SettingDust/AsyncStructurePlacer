@@ -1,0 +1,64 @@
+package settingdust.async_structure_placer.v1_20.util
+
+import net.minecraft.nbt.CompoundTag
+import net.minecraft.nbt.Tag
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.world.level.chunk.ChunkGenerator
+import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
+import net.minecraft.world.level.saveddata.SavedData
+import settingdust.async_structure_placer.util.StructureTaskQueue
+
+class PlannedStructureData(
+    private val level: ServerLevel,
+    private val generator: ChunkGenerator,
+    private val structureTemplateManager: StructureTemplateManager
+) : SavedData() {
+    companion object {
+        private const val DATA_ID = "async_structure_placer_planned_structures"
+
+        @JvmStatic
+        fun get(
+            level: ServerLevel,
+            generator: ChunkGenerator,
+            structureTemplateManager: StructureTemplateManager
+        ): PlannedStructureData {
+            val data = level.dataStorage.computeIfAbsent(
+                { tag -> load(level, generator, structureTemplateManager, tag) },
+                { PlannedStructureData(level, generator, structureTemplateManager) },
+                DATA_ID
+            )
+            StructureTaskQueue.registerDirtyCallback(level.dimension().location()) { data.setDirty() }
+            return data
+        }
+
+        private fun load(
+            level: ServerLevel,
+            generator: ChunkGenerator,
+            structureTemplateManager: StructureTemplateManager,
+            tag: CompoundTag
+        ): PlannedStructureData {
+            val data = PlannedStructureData(level, generator, structureTemplateManager)
+            val context = StructurePieceSerializationContext(
+                level.server.resourceManager,
+                level.registryAccess(),
+                level.server.structureTemplateManager
+            )
+            StructureTaskQueue.load(level.dimension().location(), context, tag, level, generator, structureTemplateManager)
+            return data
+        }
+    }
+
+    override fun save(tag: CompoundTag): CompoundTag {
+        val context = StructurePieceSerializationContext(
+            level.server.resourceManager,
+            level.registryAccess(),
+            level.server.structureTemplateManager
+        )
+        val saved = StructureTaskQueue.save(level.dimension().location(), context)
+        if (saved.contains("tasks")) {
+            tag.put("tasks", saved.getList("tasks", Tag.TAG_COMPOUND.toInt()))
+        }
+        return tag
+    }
+}
