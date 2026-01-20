@@ -1,0 +1,11 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "settingdust.async_structure_placer.fabric.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "async_structure_placer.fabric.refmap.json",
+  "mixins": [
+  ],
+  "client": [
+  ]
+}

@@ -1,0 +1,10 @@
+# Changes here will be overwritten by Copier
+_commit: 0.1.8-27-g4820c94
+_src_path: https://github.com/SettingDust/cloche-template
+author: SettingDust
+description: AsyncStructurePlacer
+group: settingdust.async_structure_placer
+id: async_structure_placer
+license: Apache License 2.0
+name: AsyncStructurePlacer
+slug: async-structure-placer
