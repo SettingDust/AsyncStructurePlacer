@@ -12,15 +12,15 @@ class ChunkAdapter : ChunkAdapter {
     }
 
     override fun getEmptyChunk(level: ServerLevel, pos: ChunkPos): ChunkAccess? {
-        return level.chunkSource.getChunk(pos.x, pos.z, ChunkStatus.EMPTY, true)
+        return level.getChunk(pos.x, pos.z, ChunkStatus.EMPTY, true)
     }
 
     override fun getStructureStartsChunk(level: ServerLevel, pos: ChunkPos): ChunkAccess? {
-        return level.chunkSource.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS, true)
+        return level.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS, true)
     }
     
     override fun getStructureReferencesChunk(level: ServerLevel, pos: ChunkPos): ChunkAccess? {
-        return level.chunkSource.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_REFERENCES, true)
+        return level.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_REFERENCES, true)
     }
 
     override fun isStructureStartsOrAfter(chunk: ChunkAccess): Boolean {

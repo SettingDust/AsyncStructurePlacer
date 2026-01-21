@@ -2,10 +2,14 @@ package settingdust.async_structure_placer.asyncjigsaw
 
 import kotlinx.coroutines.*
 import net.minecraft.core.BlockPos
+import net.minecraft.core.registries.Registries
+import net.minecraft.nbt.CompoundTag
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.level.ChunkPos
+import net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece
 import net.minecraft.world.level.levelgen.structure.Structure
+import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext
 import settingdust.async_structure_placer.AsyncStructurePlacer
 import settingdust.async_structure_placer.util.ServiceLoaderUtil
 import java.util.concurrent.ConcurrentHashMap
@@ -64,7 +68,78 @@ object AsyncJigsawPlanner {
     }
 
     /**
+     * Start planning with first piece synchronously on main thread, then continue async
+     * This ensures locate command can immediately find the structure
+     */
+    @JvmStatic
+    fun startPlanningSyncFirst(
+        structure: AsyncJigsawStructure,
+        chunkPos: ChunkPos,
+        context: Structure.GenerationContext,
+        mutableStart: MutableStructureStart,
+        level: ServerLevel?
+    ): Job {
+        // Register in persistence storage
+        if (level != null) {
+            val dimension = level.dimension().location()
+            val dimensionStarts = structureStarts.getOrPut(dimension) { ConcurrentHashMap() }
+            dimensionStarts[structure to chunkPos] = mutableStart
+            markStructureDirty(dimension, structure, chunkPos)
+        }
+        
+        // Check if already planning
+        val existing = planningTasks[chunkPos]
+        if (existing != null) {
+            AsyncStructurePlacer.LOGGER.debug("Reusing existing planning task for structure at {}", chunkPos)
+            return existing
+        }
+        
+        // Use a simple placeholder position - Adapter will calculate correct height
+        val startPos = BlockPos(context.chunkPos().minBlockX, 64, context.chunkPos().minBlockZ)
+        val existingPiecePositions = mutableStart.pieces.map { it.boundingBox.center }.toMutableSet()
+        
+        // Synchronously generate first piece and schedule remaining async
+        val job = adapter.expandJigsawSyncFirst(structure, context, startPos) { piece, isFirst ->
+            val pieceCenter = piece.boundingBox.center
+            if (pieceCenter !in existingPiecePositions) {
+                mutableStart.addPiece(piece)
+                existingPiecePositions.add(pieceCenter)
+                
+                if (isFirst) {
+                    AsyncStructurePlacer.LOGGER.info("First piece generated synchronously at {}", pieceCenter)
+                }
+                
+                // Trigger placement check for each piece
+                if (level != null) {
+                    StreamingPlacer.onPieceAdded(level, mutableStart, piece)
+                }
+            }
+        }
+        
+        // Wrap async job and mark completed
+        return planningTasks.getOrPut(chunkPos) {
+            scope.launch {
+                try {
+                    // Wait for async jigsaw generation to complete
+                    job?.join()
+                    
+                    mutableStart.markCompleted()
+                    
+                    if (level != null) {
+                        markStructureDirty(level.dimension().location(), structure, chunkPos)
+                    }
+                    
+                    AsyncStructurePlacer.LOGGER.info("Planning completed for structure at {} with {} pieces", chunkPos, mutableStart.pieces.size)
+                } catch (e: Exception) {
+                    AsyncStructurePlacer.LOGGER.error("Failed to plan structure at {}", chunkPos, e)
+                }
+            }
+        }
+    }
+    
+    /**
      * Start async planning for a structure - pieces will be added to mutableStart as they are generated
+     * Used for resuming incomplete structures from save data
      */
     @JvmStatic
     fun startPlanning(
@@ -115,6 +190,7 @@ object AsyncJigsawPlanner {
 
     /**
      * Execute Jigsaw expansion asynchronously - adds pieces to mutableStart as they are generated
+     * Supports resumption by skipping pieces that already exist
      */
     private suspend fun planJigsawAsync(
         structure: AsyncJigsawStructure,
@@ -126,21 +202,35 @@ object AsyncJigsawPlanner {
             BlockPos(it.minBlockX, 64, it.minBlockZ)
         }
         
-        AsyncStructurePlacer.LOGGER.debug("Planning jigsaw structure at {}", startPos)
+        // Track existing pieces to avoid duplicates
+        val existingPiecePositions = mutableStart.pieces.map { it.boundingBox.center }.toSet()
+        val existingPieceCount = existingPiecePositions.size
+        
+        AsyncStructurePlacer.LOGGER.debug("Planning jigsaw structure at {} (resuming with {} existing pieces)", startPos, existingPieceCount)
+        
+        var newPieceCount = 0
         
         // Use adapter to perform Jigsaw expansion with streaming callback
         adapter.expandJigsaw(structure, context, startPos) { piece ->
-            // This callback is called for EACH piece as it's generated
-            mutableStart.addPiece(piece)
-            AsyncStructurePlacer.LOGGER.debug("Piece generated and added at {} to structure at {}", piece.position, mutableStart.chunkPos)
-            
-            // Streaming placement: check if piece can be placed immediately
-            if (level != null) {
-                StreamingPlacer.onPieceAdded(level, mutableStart, piece)
+            // Skip pieces that already exist (by position)
+            val pieceCenter = piece.boundingBox.center
+            if (pieceCenter !in existingPiecePositions) {
+                // This callback is called for EACH piece as it's generated
+                mutableStart.addPiece(piece)
+                newPieceCount++
+                AsyncStructurePlacer.LOGGER.debug("New piece generated and added at {} to structure at {}", piece.position, mutableStart.chunkPos)
+                
+                // Streaming placement: check if piece can be placed immediately
+                if (level != null) {
+                    StreamingPlacer.onPieceAdded(level, mutableStart, piece)
+                }
+            } else {
+                AsyncStructurePlacer.LOGGER.debug("Skipping duplicate piece at {}", pieceCenter)
             }
         }
         
-        AsyncStructurePlacer.LOGGER.info("Completed planning with {} pieces", mutableStart.pieces.size)
+        AsyncStructurePlacer.LOGGER.info("Completed planning with {} total pieces ({} existing + {} new)", 
+            mutableStart.pieces.size, existingPieceCount, newPieceCount)
     }
 
     /**
@@ -184,23 +274,23 @@ object AsyncJigsawPlanner {
      * Save incomplete planning tasks to NBT - OPTIMIZED: 增量保存
      */
     @JvmStatic
-    fun save(dimension: ResourceLocation, context: net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext): net.minecraft.nbt.CompoundTag {
-        val tag = net.minecraft.nbt.CompoundTag()
+    fun save(dimension: ResourceLocation, context: StructurePieceSerializationContext): CompoundTag {
+        val tag = CompoundTag()
         val list = net.minecraft.nbt.ListTag()
         val dimensionStarts = structureStarts[dimension] ?: return tag
-        val structureRegistry = context.registryAccess().registryOrThrow(net.minecraft.core.registries.Registries.STRUCTURE)
+        val structureRegistry = context.registryAccess().registryOrThrow(Registries.STRUCTURE)
         
         // 获取 dirty 结构集合
-        val dirtySet = dirtyStructures[dimension] ?: emptySet<Pair<Structure, ChunkPos>>()
+        val dirtySet = dirtyStructures[dimension] ?: emptySet()
         
         var savedCount = 0
         for (entry in dimensionStarts.entries) {
             val (structure, pos) = entry.key
             val mutableStart = entry.value
             
-            // 仅保存 dirty 且未完成的任务
+            // 仅保存 dirty 且未完成的任务(支持断点续传)
             if (entry.key in dirtySet && !mutableStart.isCompleted()) {
-                val taskTag = net.minecraft.nbt.CompoundTag()
+                val taskTag = CompoundTag()
                 val structureId = structureRegistry.getKey(structure) ?: continue
                 taskTag.putString("structure", structureId.toString())
                 taskTag.putInt("x", pos.x)
@@ -230,14 +320,14 @@ object AsyncJigsawPlanner {
     @JvmStatic
     fun load(
         dimension: ResourceLocation,
-        context: net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext,
-        tag: net.minecraft.nbt.CompoundTag,
+        context: StructurePieceSerializationContext,
+        tag: CompoundTag,
         level: ServerLevel,
         generator: net.minecraft.world.level.chunk.ChunkGenerator,
         structureTemplateManager: net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
     ) {
         val list = tag.getList("planning_tasks", net.minecraft.nbt.Tag.TAG_COMPOUND.toInt())
-        val structureRegistry = context.registryAccess().registryOrThrow(net.minecraft.core.registries.Registries.STRUCTURE)
+        val structureRegistry = context.registryAccess().registryOrThrow(Registries.STRUCTURE)
         val dimensionStarts = structureStarts.getOrPut(dimension) { ConcurrentHashMap() }
         
         for (i in 0 until list.size) {
@@ -254,29 +344,47 @@ object AsyncJigsawPlanner {
                 if (loadedStart != null && loadedStart.isValid) {
                     // Convert to MutableStructureStart
                     val mutableStart = MutableStructureStart(structure, pos, 0)
+                    val existingPieceCount = loadedStart.pieces.size
                     for (piece in loadedStart.pieces) {
                         mutableStart.addPiece(piece)
                     }
                     
                     dimensionStarts[structure to pos] = mutableStart
                     
-                    // Resume planning if it's AsyncJigsawStructure
-                    if (structure is AsyncJigsawStructure && !mutableStart.isCompleted()) {
-                        val generationContext = Structure.GenerationContext(
-                            context.registryAccess(),
-                            generator,
-                            generator.biomeSource,
-                            settingdust.async_structure_placer.util.MinecraftAdapter.getRandomState(level),
-                            structureTemplateManager,
-                            level.seed,
-                            pos,
-                            level,
-                            { structure.biomes().contains(it) }
-                        )
-                        
-                        // Restart the planning task
-                        startPlanning(structure, pos, generationContext, mutableStart, level)
-                        AsyncStructurePlacer.LOGGER.info("Resumed incomplete planning task for {} at {} with {} existing pieces", structure, pos, mutableStart.pieces.size)
+                    // Resume structure generation from where it left off
+                    if (structure is AsyncJigsawStructure) {
+                        if (mutableStart.isCompleted()) {
+                            // Already completed planning, only placement remains
+                            AsyncStructurePlacer.LOGGER.info("Restored completed structure for {} at {} with {} pieces", 
+                                structure, pos, existingPieceCount)
+                            
+                            StreamingPlacer.onPlanningCompleted(level, mutableStart)
+                            
+                            // Trigger placement for already-loaded chunks
+                            for (piece in mutableStart.pieces) {
+                                StreamingPlacer.onPieceAdded(level, mutableStart, piece as PoolElementStructurePiece)
+                            }
+                        } else {
+                            // Incomplete planning - continue generation
+                            AsyncStructurePlacer.LOGGER.info("Restoring incomplete planning for {} at {} with {} existing pieces, will continue generation", 
+                                structure, pos, existingPieceCount)
+                            
+                            val generationContext = Structure.GenerationContext(
+                                context.registryAccess(),
+                                generator,
+                                generator.biomeSource,
+                                settingdust.async_structure_placer.util.MinecraftAdapter.getRandomState(level),
+                                structureTemplateManager,
+                                level.seed,
+                                pos,
+                                level,
+                                { structure.biomes().contains(it) }
+                            )
+                            
+                            // Note: Current implementation will regenerate from scratch
+                            // TODO: Implement proper resumption by tracking generation state
+                            startPlanning(structure, pos, generationContext, mutableStart, level)
+                        }
                     }
                 }
             }

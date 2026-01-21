@@ -3,6 +3,7 @@ package settingdust.async_structure_placer.v1_20.asyncjigsaw
 import com.google.common.collect.Lists
 import com.google.common.collect.Queues
 import com.mojang.logging.LogUtils
+import kotlinx.coroutines.*
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Holder
 import net.minecraft.core.Registry
@@ -40,6 +41,7 @@ import java.util.*
  */
 object CustomJigsawPlacement {
     private val LOGGER = LogUtils.getLogger()
+    private val asyncScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
     /**
      * Expand jigsaw structure with streaming piece generation
@@ -56,6 +58,52 @@ object CustomJigsawPlacement {
         maxDistanceFromCenter: Int,
         onPieceGenerated: (PoolElementStructurePiece) -> Unit
     ) {
+        expandJigsawInternal(
+            context, startPool, startJigsawName, maxDepth, pos,
+            useExpansionHack, projectStartToHeightmap, maxDistanceFromCenter,
+            onPieceGenerated = { piece, _ -> onPieceGenerated(piece) },
+            asyncRemaining = false
+        )
+    }
+    
+    /**
+     * Expand jigsaw with first piece synchronous, remaining async
+     * Returns Job for async generation, or null if only 1 piece
+     */
+    fun expandJigsawSyncFirst(
+        context: Structure.GenerationContext,
+        startPool: Holder<StructureTemplatePool>,
+        startJigsawName: Optional<ResourceLocation>,
+        maxDepth: Int,
+        pos: BlockPos,
+        useExpansionHack: Boolean,
+        projectStartToHeightmap: Optional<Heightmap.Types>,
+        maxDistanceFromCenter: Int,
+        onPieceGenerated: (PoolElementStructurePiece, Boolean) -> Unit
+    ): Job? {
+        return expandJigsawInternal(
+            context, startPool, startJigsawName, maxDepth, pos,
+            useExpansionHack, projectStartToHeightmap, maxDistanceFromCenter,
+            onPieceGenerated = onPieceGenerated,
+            asyncRemaining = true
+        )
+    }
+
+    /**
+     * Internal implementation - handles both sync and sync-first modes
+     */
+    private fun expandJigsawInternal(
+        context: Structure.GenerationContext,
+        startPool: Holder<StructureTemplatePool>,
+        startJigsawName: Optional<ResourceLocation>,
+        maxDepth: Int,
+        pos: BlockPos,
+        useExpansionHack: Boolean,
+        projectStartToHeightmap: Optional<Heightmap.Types>,
+        maxDistanceFromCenter: Int,
+        onPieceGenerated: (PoolElementStructurePiece, Boolean) -> Unit,
+        asyncRemaining: Boolean
+    ): Job? {
         val registryAccess = context.registryAccess()
         val chunkGenerator = context.chunkGenerator()
         val structureTemplateManager = context.structureTemplateManager()
@@ -68,7 +116,7 @@ object CustomJigsawPlacement {
         val element = pool.getRandomTemplate(random)
 
         if (element == EmptyPoolElement.INSTANCE) {
-            return
+            return null
         }
 
         // Calculate starting position
@@ -80,7 +128,7 @@ object CustomJigsawPlacement {
                     "No starting jigsaw {} found in start pool {}", jigsawName,
                     startPool.unwrapKey().map { it.location().toString() }.orElse("<unregistered>")
                 )
-                return
+                return null
             }
             namedJigsaw.get()
         } else {
@@ -114,8 +162,8 @@ object CustomJigsawPlacement {
         val groundDelta = boundingBox.minY() + firstPiece.groundLevelDelta
         firstPiece.move(0, yPos - groundDelta, 0)
 
-        // STREAM: Callback for first piece immediately!
-        onPieceGenerated(firstPiece)
+        // STREAM: Callback for first piece immediately (isFirst=true)
+        onPieceGenerated(firstPiece, true)
 
         // Continue placing children if max depth > 0
         if (maxDepth > 0) {
@@ -135,20 +183,42 @@ object CustomJigsawPlacement {
                 BooleanOp.ONLY_FIRST
             )
 
-            addPiecesStreaming(
-                context.randomState(),
-                maxDepth,
-                useExpansionHack,
-                chunkGenerator,
-                structureTemplateManager,
-                heightAccessor,
-                random,
-                poolRegistry,
-                firstPiece,
-                MutableObject(freeShape),
-                onPieceGenerated
-            )
+            if (asyncRemaining) {
+                // Async mode: spawn coroutine for remaining pieces
+                return asyncScope.launch {
+                    addPiecesStreaming(
+                        context.randomState(),
+                        maxDepth,
+                        useExpansionHack,
+                        chunkGenerator,
+                        structureTemplateManager,
+                        heightAccessor,
+                        random,
+                        poolRegistry,
+                        firstPiece,
+                        MutableObject(freeShape),
+                        { piece -> onPieceGenerated(piece, false) }  // isFirst=false for remaining
+                    )
+                }
+            } else {
+                // Sync mode: generate all pieces synchronously
+                addPiecesStreaming(
+                    context.randomState(),
+                    maxDepth,
+                    useExpansionHack,
+                    chunkGenerator,
+                    structureTemplateManager,
+                    heightAccessor,
+                    random,
+                    poolRegistry,
+                    firstPiece,
+                    MutableObject(freeShape),
+                    { piece -> onPieceGenerated(piece, false) }  // isFirst=false for remaining
+                )
+            }
         }
+        
+        return null  // No async job if maxDepth == 0
     }
 
     private fun getRandomNamedJigsaw(

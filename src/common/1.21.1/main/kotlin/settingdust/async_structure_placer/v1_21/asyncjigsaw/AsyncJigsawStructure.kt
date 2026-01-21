@@ -3,8 +3,6 @@ package settingdust.async_structure_placer.v1_21.asyncjigsaw
 import com.mojang.serialization.Codec
 import com.mojang.serialization.MapCodec
 import com.mojang.serialization.codecs.RecordCodecBuilder
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.runBlocking
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Holder
 import net.minecraft.core.RegistryAccess
@@ -101,17 +99,9 @@ class AsyncJigsawStructure(
         // Create MutableStructureStart immediately
         val mutableStart = MutableStructureStart(this, chunkPos, references)
 
-        // Start async planning - pieces will be added to mutableStart as they are generated
-        AsyncJigsawPlanner.startPlanning(this, chunkPos, context, mutableStart, level)
-
-        // For locate command, wait for at least one piece
-        runBlocking {
-            var attempts = 0
-            while (attempts < 100 && mutableStart.pieces.isEmpty()) {
-                delay(100)
-                attempts++
-            }
-        }
+        // Synchronously generate first piece on main thread (for locate command)
+        // expandJigsaw will callback immediately for first piece, then continue async
+        AsyncJigsawPlanner.startPlanningSyncFirst(this, chunkPos, context, mutableStart, level)
 
         if (mutableStart.pieces.isEmpty()) {
             AsyncStructurePlacer.LOGGER.warn("No pieces generated for async_jigsaw at {}", chunkPos)
