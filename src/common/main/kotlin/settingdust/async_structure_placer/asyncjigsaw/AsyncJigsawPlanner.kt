@@ -19,6 +19,8 @@ object AsyncJigsawPlanner {
     private val structureStarts = ConcurrentHashMap<ResourceLocation, ConcurrentHashMap<Pair<Structure, ChunkPos>, MutableStructureStart>>()
     private val dirtyCallbacks = ConcurrentHashMap<ResourceLocation, () -> Unit>()
     
+    private val dirtyStructures = ConcurrentHashMap<ResourceLocation, MutableSet<Pair<Structure, ChunkPos>>>()
+    
     private val adapter: AsyncJigsawAdapter by lazy { ServiceLoaderUtil.findService() }
     
     // ThreadLocal to pass ServerLevel from Mixin to planning
@@ -55,6 +57,11 @@ object AsyncJigsawPlanner {
     private fun markDirty(dimension: ResourceLocation) {
         dirtyCallbacks[dimension]?.invoke()
     }
+    
+    private fun markStructureDirty(dimension: ResourceLocation, structure: Structure, pos: ChunkPos) {
+        dirtyStructures.getOrPut(dimension) { ConcurrentHashMap.newKeySet() }.add(structure to pos)
+        markDirty(dimension)
+    }
 
     /**
      * Start async planning for a structure - pieces will be added to mutableStart as they are generated
@@ -72,7 +79,7 @@ object AsyncJigsawPlanner {
             val dimension = level.dimension().location()
             val dimensionStarts = structureStarts.getOrPut(dimension) { ConcurrentHashMap() }
             dimensionStarts[structure to chunkPos] = mutableStart
-            markDirty(dimension)
+            markStructureDirty(dimension, structure, chunkPos)
         }
         
         // Check if already planning
@@ -95,7 +102,7 @@ object AsyncJigsawPlanner {
                     
                     // Mark dirty when completed (will skip saving completed tasks)
                     if (level != null) {
-                        markDirty(level.dimension().location())
+                        markStructureDirty(level.dimension().location(), structure, chunkPos)
                     }
                     
                     AsyncStructurePlacer.LOGGER.info("Async planning completed for structure at {} with {} pieces", chunkPos, mutableStart.pieces.size)
@@ -174,7 +181,7 @@ object AsyncJigsawPlanner {
     }
     
     /**
-     * Save incomplete planning tasks to NBT
+     * Save incomplete planning tasks to NBT - OPTIMIZED: 增量保存
      */
     @JvmStatic
     fun save(dimension: ResourceLocation, context: net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext): net.minecraft.nbt.CompoundTag {
@@ -183,12 +190,16 @@ object AsyncJigsawPlanner {
         val dimensionStarts = structureStarts[dimension] ?: return tag
         val structureRegistry = context.registryAccess().registryOrThrow(net.minecraft.core.registries.Registries.STRUCTURE)
         
+        // 获取 dirty 结构集合
+        val dirtySet = dirtyStructures[dimension] ?: emptySet<Pair<Structure, ChunkPos>>()
+        
+        var savedCount = 0
         for (entry in dimensionStarts.entries) {
             val (structure, pos) = entry.key
             val mutableStart = entry.value
             
-            // Only save incomplete tasks
-            if (!mutableStart.isCompleted()) {
+            // 仅保存 dirty 且未完成的任务
+            if (entry.key in dirtySet && !mutableStart.isCompleted()) {
                 val taskTag = net.minecraft.nbt.CompoundTag()
                 val structureId = structureRegistry.getKey(structure) ?: continue
                 taskTag.putString("structure", structureId.toString())
@@ -201,11 +212,15 @@ object AsyncJigsawPlanner {
                 }
                 
                 list.add(taskTag)
+                savedCount++
             }
         }
         
+        // 清理 dirty 标记
+        dirtyStructures[dimension]?.clear()
+        
         tag.put("planning_tasks", list)
-        AsyncStructurePlacer.LOGGER.info("Saved {} incomplete planning tasks for {}", list.size, dimension)
+        AsyncStructurePlacer.LOGGER.info("Saved {} incomplete planning tasks for {} (incremental)", savedCount, dimension)
         return tag
     }
     

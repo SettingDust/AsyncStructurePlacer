@@ -2,6 +2,7 @@ package settingdust.async_structure_placer.asyncjigsaw
 
 import net.minecraft.core.SectionPos
 import net.minecraft.server.level.ServerLevel
+import net.minecraft.util.RandomSource
 import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.chunk.ChunkAccess
 import net.minecraft.world.level.levelgen.structure.BoundingBox
@@ -9,6 +10,8 @@ import net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece
 import net.minecraft.world.level.levelgen.structure.StructurePiece
 import settingdust.async_structure_placer.AsyncStructurePlacer
 import settingdust.async_structure_placer.util.ChunkAdapter
+import settingdust.async_structure_placer.util.intersectsChunk
+import settingdust.async_structure_placer.util.toChunkRange
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
@@ -43,108 +46,107 @@ object StreamingPlacer {
      */
     @JvmStatic
     fun onPieceAdded(level: ServerLevel, structureStart: MutableStructureStart, piece: PoolElementStructurePiece) {
-        AsyncStructurePlacer.LOGGER.debug("Piece added to structure at {}: {}", structureStart.chunkPos, piece.position)
+        val chunkRange = piece.boundingBox.toChunkRange()
         
-        val box = piece.boundingBox
-        val minChunkX = box.minX() shr 4
-        val maxChunkX = box.maxX() shr 4
-        val minChunkZ = box.minZ() shr 4
-        val maxChunkZ = box.maxZ() shr 4
-        
-        // Process each chunk in the piece's range
-        for (x in minChunkX..maxChunkX) {
-            for (z in minChunkZ..maxChunkZ) {
-                val chunkPos = ChunkPos(x, z)
+        // 批量处理所有受影响的区块
+        chunkRange.forEach { chunkPos ->
+            try {
+                // Load chunk to STRUCTURE_REFERENCES stage to add reference
+                // StructureManagerMixin ensures this uses ServerLevel, avoiding cross-region errors
+                val chunk = ChunkAdapter.getStructureReferencesChunk(level, chunkPos)
                 
-                try {
-                    // Load chunk to STRUCTURE_REFERENCES stage to add reference
-                    // StructureManagerMixin ensures this uses ServerLevel, avoiding cross-region errors
-                    val chunk = ChunkAdapter.getStructureReferencesChunk(level, chunkPos)
+                if (chunk != null) {
+                    // 1. Add structure reference
+                    val sectionPos = SectionPos.bottomOf(chunk)
+                    level.structureManager().addReferenceForStructure(
+                        sectionPos,
+                        structureStart.structure,
+                        ChunkPos.asLong(structureStart.chunkPos.x, structureStart.chunkPos.z),
+                        chunk
+                    )
                     
-                    if (chunk != null) {
-                        // 1. Add structure reference
-                        val sectionPos = SectionPos.bottomOf(chunk)
-                        level.structureManager().addReferenceForStructure(
-                            sectionPos,
-                            structureStart.structure,
-                            ChunkPos.asLong(structureStart.chunkPos.x, structureStart.chunkPos.z),
-                            chunk
+                    // 2. Mark chunk as dirty to save reference
+                    chunk.setUnsaved(true)
+                    
+                    // 3. If chunk is at FEATURES stage, place immediately
+                    if (ChunkAdapter.isFeaturesOrAfter(chunk)) {
+                        val chunkBox = BoundingBox(
+                            chunkPos.minBlockX,
+                            piece.boundingBox.minY(),
+                            chunkPos.minBlockZ,
+                            chunkPos.maxBlockX,
+                            piece.boundingBox.maxY(),
+                            chunkPos.maxBlockZ
                         )
                         
-                        // 2. Mark chunk as dirty to save reference
-                        chunk.setUnsaved(true)
-                        
-                        AsyncStructurePlacer.LOGGER.debug(
-                            "Added structure reference for piece at {} to chunk {}",
-                            piece.position, chunkPos
-                        )
-                        
-                        // 3. If chunk is at FEATURES stage, place immediately
-                        if (ChunkAdapter.isFeaturesOrAfter(chunk)) {
-                            val chunkBox = BoundingBox(
-                                chunkPos.minBlockX,
-                                box.minY(),
-                                chunkPos.minBlockZ,
-                                chunkPos.maxBlockX,
-                                box.maxY(),
-                                chunkPos.maxBlockZ
+                        if (piece.boundingBox.intersects(chunkBox)) {
+                            // Create thread-safe random instance per piece using world seed + position
+                            val pieceRandom = createPieceRandom(level, piece, chunkPos)
+                            piece.postProcess(
+                                level,
+                                level.structureManager(),
+                                level.chunkSource.generator,
+                                pieceRandom,
+                                chunkBox,
+                                chunkPos,
+                                piece.boundingBox.center
                             )
-                            
-                            if (box.intersects(chunkBox)) {
-                                piece.postProcess(
-                                    level,
-                                    level.structureManager(),
-                                    level.chunkSource.generator,
-                                    level.random,
-                                    chunkBox,
-                                    chunkPos,
-                                    box.center
-                                )
-                                
-                                AsyncStructurePlacer.LOGGER.info(
-                                    "Placed piece at {} in chunk {} (streaming placement)",
-                                    piece.position, chunkPos
-                                )
-                            }
                         }
                     }
-                } catch (e: Exception) {
-                    AsyncStructurePlacer.LOGGER.error(
-                        "Failed to process piece at {} for chunk {}",
-                        piece.position, chunkPos, e
-                    )
+                }
+            } catch (e: Exception) {
+                AsyncStructurePlacer.LOGGER.error(
+                    "Failed to process piece at {} for chunk {}",
+                    piece.position, chunkPos, e
+                )
+            }
+        }
+    }
+
+    /**
+     * Called when chunk is loaded - REACTIVATED
+     * 处理区块加载后的结构放置
+     */
+    @JvmStatic
+    fun onChunkLoad(level: ServerLevel, chunk: ChunkAccess) {
+        // 仅在 FEATURES 阶段处理
+        if (!ChunkAdapter.isFeaturesOrAfter(chunk)) return
+        
+        val dimension = level.dimension().location().toString()
+        val chunkPos = chunk.pos
+        
+        // 查询该区块相关的所有待放置结构
+        val relevantStructures = pendingStructures.filter { (key, start) ->
+            key.first == dimension && start.boundingBox.intersectsChunk(chunkPos)
+        }
+        
+        for ((key, start) in relevantStructures) {
+            // 获取该区块内的 pieces
+            val piecesInChunk = start.getPiecesForChunk(chunkPos)
+            val placed = placedPieces.getOrPut(key) { ConcurrentHashMap.newKeySet() }
+            
+            for (piece in piecesInChunk) {
+                val index = start.pieces.indexOf(piece)
+                if (index >= 0 && !placed.contains(index)) {
+                    // 检查 piece 的所有区块是否就绪
+                    if (areAllChunksLoaded(level, piece)) {
+                        placePiece(level, start, piece, index, placed)
+                    }
                 }
             }
         }
     }
 
     /**
-     * Called when chunk is loaded
-     */
-    @JvmStatic
-    fun onChunkLoad(level: ServerLevel, chunk: ChunkAccess) {
-        // TODO: Streaming placer needs to be redesigned after removing MutableStructureStart
-        // Currently disabled as planning now returns List<PoolElementStructurePiece> instead of MutableStructureStart
-        AsyncStructurePlacer.LOGGER.debug("StreamingPlacer.onChunkLoad temporarily disabled")
-    }
-
-    /**
-     * 检查已加载的区块并放置
+     * 检查已加载的区块并放置 - OPTIMIZED
      */
     private fun checkAndPlaceForLoadedChunks(level: ServerLevel, structureStart: MutableStructureStart) {
-        val boundingBox = structureStart.boundingBox
-        val minChunkX = boundingBox.minX() shr 4
-        val maxChunkX = boundingBox.maxX() shr 4
-        val minChunkZ = boundingBox.minZ() shr 4
-        val maxChunkZ = boundingBox.maxZ() shr 4
+        val chunkRange = structureStart.boundingBox.toChunkRange()
         
-        for (x in minChunkX..maxChunkX) {
-            for (z in minChunkZ..maxChunkZ) {
-                val chunkPos = ChunkPos(x, z)
-                val chunk = level.chunkSource.getChunkNow(x, z)
-                if (chunk != null && ChunkAdapter.isStructureStartsOrAfter(chunk)) {
-                    checkAndPlacePieces(level, structureStart, chunkPos)
-                }
+        chunkRange.forEach { chunkPos ->
+            val chunk = level.chunkSource.getChunkNow(chunkPos.x, chunkPos.z)
+            if (chunk != null && ChunkAdapter.isStructureStartsOrAfter(chunk)) {
+                checkAndPlacePieces(level, structureStart, chunkPos)
             }
         }
     }
@@ -178,24 +180,21 @@ object StreamingPlacer {
     }
 
     /**
-     * 检查 piece 的所有区块是否都已加载
+     * 检查 piece 的所有区块是否都已加载 - OPTIMIZED
      */
     private fun areAllChunksLoaded(level: ServerLevel, piece: StructurePiece): Boolean {
-        val box = piece.boundingBox
-        val minChunkX = box.minX() shr 4
-        val maxChunkX = box.maxX() shr 4
-        val minChunkZ = box.minZ() shr 4
-        val maxChunkZ = box.maxZ() shr 4
+        val chunkRange = piece.boundingBox.toChunkRange()
         
-        for (x in minChunkX..maxChunkX) {
-            for (z in minChunkZ..maxChunkZ) {
-                val chunk = level.chunkSource.getChunkNow(x, z)
-                if (chunk == null || !ChunkAdapter.isStructureStartsOrAfter(chunk)) {
-                    return false
-                }
+        // 使用 forEach 提前退出
+        var allLoaded = true
+        chunkRange.forEach { chunkPos ->
+            val chunk = level.chunkSource.getChunkNow(chunkPos.x, chunkPos.z)
+            if (chunk == null || !ChunkAdapter.isStructureStartsOrAfter(chunk)) {
+                allLoaded = false
+                return@forEach
             }
         }
-        return true
+        return allLoaded
     }
 
     /**
@@ -213,12 +212,15 @@ object StreamingPlacer {
             val chunkPos = ChunkPos(box.minX() shr 4, box.minZ() shr 4)
             val blockPos = box.center
             
+            // Create thread-safe random instance per piece using world seed + position
+            val pieceRandom = createPieceRandom(level, piece, chunkPos)
+            
             // 调用原版放置逻辑
             piece.postProcess(
                 level,
                 level.structureManager(),
                 level.chunkSource.generator,
-                level.random,
+                pieceRandom,
                 box,
                 chunkPos,
                 blockPos
@@ -236,31 +238,25 @@ object StreamingPlacer {
     }
 
     /**
-     * 更新区块的结构 reference
+     * 更新区块的结构 reference - OPTIMIZED
      */
     private fun updateChunkReferences(
         level: ServerLevel,
         structureStart: MutableStructureStart,
         piece: StructurePiece
     ) {
-        val box = piece.boundingBox
-        val minChunkX = box.minX() shr 4
-        val maxChunkX = box.maxX() shr 4
-        val minChunkZ = box.minZ() shr 4
-        val maxChunkZ = box.maxZ() shr 4
+        val chunkRange = piece.boundingBox.toChunkRange()
         
-        for (x in minChunkX..maxChunkX) {
-            for (z in minChunkZ..maxChunkZ) {
-                val chunk = level.chunkSource.getChunkNow(x, z)
-                if (chunk != null) {
-                    val sectionPos = SectionPos.bottomOf(chunk)
-                    level.structureManager().addReferenceForStructure(
-                        sectionPos,
-                        structureStart.structure,
-                        ChunkPos.asLong(structureStart.chunkPos.x, structureStart.chunkPos.z),
-                        chunk
-                    )
-                }
+        chunkRange.forEach { chunkPos ->
+            val chunk = level.chunkSource.getChunkNow(chunkPos.x, chunkPos.z)
+            if (chunk != null) {
+                val sectionPos = SectionPos.bottomOf(chunk)
+                level.structureManager().addReferenceForStructure(
+                    sectionPos,
+                    structureStart.structure,
+                    ChunkPos.asLong(structureStart.chunkPos.x, structureStart.chunkPos.z),
+                    chunk
+                )
             }
         }
     }
@@ -286,6 +282,20 @@ object StreamingPlacer {
         }
     }
 
+    /**
+     * Create a thread-safe Random instance for piece placement
+     * Uses deterministic seed based on world seed, piece position, and chunk position
+     */
+    private fun createPieceRandom(level: ServerLevel, piece: StructurePiece, chunkPos: ChunkPos): RandomSource {
+        val seed = level.seed
+        val pos = piece.boundingBox.center
+        // Combine world seed with piece position and chunk for deterministic but unique random
+        val pieceSeed = seed xor 
+                       (pos.x.toLong() shl 32 or pos.z.toLong()) xor
+                       (chunkPos.x.toLong() shl 16 or chunkPos.z.toLong())
+        return RandomSource.create(pieceSeed)
+    }
+    
     /**
      * 清理指定维度的待放置结构
      */

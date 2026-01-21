@@ -6,8 +6,7 @@
   "refmap": "async_structure_placer.refmap.json",
   "mixins": [
     "MinecraftServerMixin",
-    "StructureManagerAccessor",
-    "StructureManagerMixin"
+    "StructureManagerAccessor"
   ],
   "client": [
   ]
