@@ -2,26 +2,30 @@ package settingdust.async_structure_placer.util
 
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.runBlocking
 import net.minecraft.core.BlockPos
-import net.minecraft.core.QuartPos
-import net.minecraft.resources.ResourceLocation
+import net.minecraft.core.Holder
+import net.minecraft.core.RegistryAccess
 import net.minecraft.world.level.ChunkPos
+import net.minecraft.world.level.LevelHeightAccessor
 import net.minecraft.world.level.chunk.ChunkGenerator
 import net.minecraft.world.level.chunk.ChunkGeneratorStructureState
 import net.minecraft.world.level.levelgen.LegacyRandomSource
 import net.minecraft.world.level.levelgen.RandomState
 import net.minecraft.world.level.levelgen.WorldgenRandom
+import net.minecraft.world.level.levelgen.structure.Structure
 import net.minecraft.world.level.levelgen.structure.StructureSet.StructureSelectionEntry
 import net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStructurePlacement
 import net.minecraft.world.level.levelgen.structure.placement.RandomSpreadStructurePlacement
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
 
 object StructurePredictor {
-    data class StructureInfo(val pos: BlockPos, val id: ResourceLocation)
+    data class StructureInfo(
+        val pos: ChunkPos,
+        val holder: Holder<Structure>,
+        val stub: Structure.GenerationStub
+    )
 
-    @JvmStatic
-    @JvmOverloads
-    fun predictStructuresInRect(
+    suspend fun predictStructures(
         generator: ChunkGenerator,
         state: ChunkGeneratorStructureState,
         randomState: RandomState,
@@ -30,31 +34,9 @@ object StructurePredictor {
         minChunkZ: Int,
         maxChunkX: Int,
         maxChunkZ: Int,
-        biomePrefilter: Boolean = true
-    ): List<StructureInfo> = runBlocking {
-        predictStructuresInRectAsync(
-            generator,
-            state,
-            randomState,
-            seed,
-            minChunkX,
-            minChunkZ,
-            maxChunkX,
-            maxChunkZ,
-            biomePrefilter
-        )
-    }
-
-    suspend fun predictStructuresInRectAsync(
-        generator: ChunkGenerator,
-        state: ChunkGeneratorStructureState,
-        randomState: RandomState,
-        seed: Long,
-        minChunkX: Int,
-        minChunkZ: Int,
-        maxChunkX: Int,
-        maxChunkZ: Int,
-        biomePrefilter: Boolean = true
+        registryAccess: RegistryAccess,
+        structureTemplateManager: StructureTemplateManager,
+        heightAccessor: LevelHeightAccessor
     ): List<StructureInfo> {
         val biomeSource = generator.biomeSource
         val possibleSets = state.possibleStructureSets()
@@ -65,12 +47,21 @@ object StructurePredictor {
             val placement = set.placement()
             val entries = set.structures()
 
-            fun processChunk(cp: ChunkPos) {
-                if (cp.x in minChunkX..maxChunkX && cp.z in minChunkZ..maxChunkZ) {
-                    if (placement.isStructureChunk(state, cp.x, cp.z)) {
-                        val match = selectWeightedStructure(entries, seed, cp, generator, randomState, biomePrefilter)
-                        match?.structure()?.unwrapKey()?.ifPresent {
-                            result.add(StructureInfo(placement.getLocatePos(cp), it.location()))
+            fun processChunk(pos: ChunkPos) {
+                if (pos.x in minChunkX..maxChunkX && pos.z in minChunkZ..maxChunkZ) {
+                    if (placement.isStructureChunk(state, pos.x, pos.z)) {
+                        val stubResult = selectWeightedStructure(
+                            entries,
+                            seed,
+                            pos,
+                            generator,
+                            randomState,
+                            registryAccess,
+                            structureTemplateManager,
+                            heightAccessor
+                        )
+                        stubResult?.let { (entry, stub) ->
+                            result.add(StructureInfo(pos, entry.structure(), stub))
                         }
                     }
                 }
@@ -105,12 +96,24 @@ object StructurePredictor {
         pos: ChunkPos,
         generator: ChunkGenerator,
         randomState: RandomState,
-        biomePrefilter: Boolean
-    ): StructureSelectionEntry? {
+        registryAccess: RegistryAccess,
+        structureTemplateManager: StructureTemplateManager,
+        heightAccessor: LevelHeightAccessor
+    ): Pair<StructureSelectionEntry, Structure.GenerationStub>? {
         if (entries.isEmpty()) return null
         if (entries.size == 1) {
             val entry = entries[0]
-            return if (isValidBiome(entry, pos, generator, randomState, biomePrefilter)) entry else null
+            val stub = findStub(
+                entry,
+                seed,
+                pos,
+                generator,
+                randomState,
+                registryAccess,
+                structureTemplateManager,
+                heightAccessor
+            )
+            return if (stub != null) entry to stub else null
         }
 
         val random = WorldgenRandom(LegacyRandomSource(0L))
@@ -131,8 +134,18 @@ object StructurePredictor {
             }
 
             val entry = availableEntries[selectedIndex]
-            if (isValidBiome(entry, pos, generator, randomState, biomePrefilter)) {
-                return entry
+            val stub = findStub(
+                entry,
+                seed,
+                pos,
+                generator,
+                randomState,
+                registryAccess,
+                structureTemplateManager,
+                heightAccessor
+            )
+            if (stub != null) {
+                return entry to stub
             }
 
             availableEntries.removeAt(selectedIndex)
@@ -142,20 +155,29 @@ object StructurePredictor {
         return null
     }
 
-    private fun isValidBiome(
+    private fun findStub(
         entry: StructureSelectionEntry,
+        seed: Long,
         pos: ChunkPos,
         generator: ChunkGenerator,
         randomState: RandomState,
-        biomePrefilter: Boolean
-    ): Boolean {
-        if (!biomePrefilter) return true
-        val locatePos = pos.middleBlockPosition(64) // 粗略估算定位点
-        val qx = QuartPos.fromBlock(locatePos.x)
-        val qz = QuartPos.fromBlock(locatePos.z)
-        val sample = generator.biomeSource.getNoiseBiome(qx, QuartPos.fromBlock(64), qz, randomState.sampler())
-        return entry.structure().value().biomes().contains(sample)
+        registryAccess: RegistryAccess,
+        structureTemplateManager: StructureTemplateManager,
+        heightAccessor: LevelHeightAccessor
+    ): Structure.GenerationStub? {
+        val structure = entry.structure().value()
+        val context = Structure.GenerationContext(
+            registryAccess,
+            generator,
+            generator.biomeSource,
+            randomState,
+            structureTemplateManager,
+            seed,
+            pos,
+            heightAccessor
+        ) { structure.biomes().contains(it) }
+        return structure.findValidGenerationPoint(context).orElse(null)
     }
 
-    private fun ChunkPos.middleBlockPosition(y: Int) = BlockPos(getMiddleBlockX(), y, getMiddleBlockZ())
+    private fun ChunkPos.middleBlockPosition(y: Int) = BlockPos(middleBlockX, y, middleBlockZ)
 }

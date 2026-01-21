@@ -17,8 +17,8 @@ import net.minecraft.world.level.levelgen.structure.Structure
 import net.minecraft.world.level.levelgen.structure.StructureStart
 import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
+import settingdust.async_structure_placer.AsyncStructurePlacer
 import java.util.concurrent.ConcurrentHashMap
-import java.util.function.Supplier
 import kotlin.math.abs
 
 object StructureTaskQueue {
@@ -36,6 +36,58 @@ object StructureTaskQueue {
         dirtyCallbacks[dimension]?.invoke()
     }
 
+    private val playerLastPositions = ConcurrentHashMap<ResourceLocation, MutableMap<java.util.UUID, ChunkPos>>()
+
+    @JvmStatic
+    fun tick(level: ServerLevel) {
+        val dimension = level.dimension().location()
+        val players = level.players()
+        val generator = level.chunkSource.generator
+        val structureState = level.chunkSource.generatorState
+        val randomState = level.chunkSource.randomState()
+        val seed = level.seed
+        val registryAccess = level.registryAccess()
+        val structureTemplateManager = level.server.structureManager
+
+        val lastPositions = playerLastPositions.getOrPut(dimension) { mutableMapOf() }
+
+        for (player in players) {
+            val currentPos = player.chunkPosition()
+            val lastPos = lastPositions[player.uuid]
+
+            if (lastPos == null || abs(currentPos.x - lastPos.x) > 4 || abs(currentPos.z - lastPos.z) > 4) {
+                lastPositions[player.uuid] = currentPos
+                            
+                AsyncStructurePlacer.LOGGER.debug("Player {} moved to {}, triggering prediction in radius 12 around {}", player.name.string, currentPos, currentPos)
+                            
+                // 预测半径设为 12 区块
+                val radius = 12
+                cleanup(dimension, currentPos, 32)
+                queuePrediction(
+                    level,
+                    generator,
+                    structureState,
+                    randomState,
+                    seed,
+                    currentPos.x - radius,
+                    currentPos.z - radius,
+                    currentPos.x + radius,
+                    currentPos.z + radius,
+                    registryAccess,
+                    structureTemplateManager,
+                    null
+                )
+            }
+        }
+
+        // 每 300 ticks 清理一次远处的任务
+        if (level.server.tickCount % 300 == 0) {
+            for (player in players) {
+                cleanup(dimension, player.chunkPosition(), 32)
+            }
+        }
+    }
+
     @JvmStatic
     fun queuePrediction(
         level: ServerLevel,
@@ -49,40 +101,45 @@ object StructureTaskQueue {
         maxChunkZ: Int,
         registryAccess: RegistryAccess,
         structureTemplateManager: StructureTemplateManager,
-        chunk: ChunkAccess
+        chunk: ChunkAccess?
     ) {
         val dimension = level.dimension().location()
         scope.launch {
-            val predictions = StructurePredictor.predictStructuresInRectAsync(
-                generator, state, randomState, seed, minChunkX, minChunkZ, maxChunkX, maxChunkZ, true
+            val predictions = StructurePredictor.predictStructures(
+                generator,
+                state,
+                randomState,
+                seed,
+                minChunkX,
+                minChunkZ,
+                maxChunkX,
+                maxChunkZ,
+                registryAccess,
+                structureTemplateManager,
+                level
             )
-            val structureRegistry = registryAccess.registryOrThrow(Registries.STRUCTURE)
+            
+            if (predictions.isNotEmpty()) {
+                AsyncStructurePlacer.LOGGER.info("Predicted {} structures in range [{}, {}] to [{}, {}] in {}", predictions.size, minChunkX, minChunkZ, maxChunkX, maxChunkZ, dimension)
+            }
+
             for (info in predictions) {
-                val chunkPos = ChunkPos(info.pos)
-                val structure = structureRegistry.get(info.id) ?: continue
-                val deferred = getOrStart(dimension, structure, chunkPos) {
-                    structure.generate(
-                        registryAccess,
-                        generator,
-                        generator.biomeSource,
-                        randomState,
-                        structureTemplateManager,
-                        seed,
-                        chunkPos,
-                        0,
-                        chunk,
-                        { structure.biomes().contains(it) }
-                    )
+                val structure = info.holder.value()
+                val deferred = getOrStart(dimension, structure, info.pos) {
+                    val piecesBuilder = info.stub.piecesBuilder
+                    StructureStart(structure, info.pos, 0, piecesBuilder.build())
                 }
 
                 launch {
                     val start = deferred.await()
-                    if (start != null && start.isValid) {
-                        MinecraftAdapter.touchStructureStarts(level, chunkPos)
-                        // Replace placeholder if exists
+                    if (start.isValid) {
+                        MinecraftAdapter.touchStructureStarts(level, info.pos)
                         level.server.execute {
-                            val chunk = MinecraftAdapter.getStructureStartsChunk(level, chunkPos)
-                            chunk?.setStartForStructure(structure, start)
+                            val chunk = MinecraftAdapter.getStructureStartsChunk(level, info.pos)
+                            if (chunk != null) {
+                                chunk.setStartForStructure(structure, start)
+                                markDirty(dimension)
+                            }
                         }
                     }
                 }
@@ -101,35 +158,11 @@ object StructureTaskQueue {
         var newlyAdded = false
         val deferred = dimensionTasks.getOrPut(structure to pos) {
             newlyAdded = true
+            AsyncStructurePlacer.LOGGER.debug("New prediction task added: {} at {} in {}", structure, pos, dimension)
             scope.async {
                 try {
                     val start = factory()
                     if (start.isValid) markDirty(dimension)
-                    start
-                } catch (e: Exception) {
-                    StructureStart.INVALID_START
-                }
-            }
-        }
-        if (newlyAdded) markDirty(dimension)
-        return deferred
-    }
-
-    @JvmStatic
-    fun getOrStartJava(
-        dimension: ResourceLocation,
-        structure: Structure,
-        pos: ChunkPos,
-        factory: Supplier<StructureStart>
-    ): Deferred<StructureStart> {
-        val dimensionTasks = tasks.getOrPut(dimension) { ConcurrentHashMap() }
-        var newlyAdded = false
-        val deferred = dimensionTasks.getOrPut(structure to pos) {
-            newlyAdded = true
-            scope.async {
-                try {
-                    val start = factory.get()
-                    if (start != null && start.isValid) markDirty(dimension)
                     start
                 } catch (e: Exception) {
                     StructureStart.INVALID_START
@@ -181,7 +214,7 @@ object StructureTaskQueue {
 
             if (deferred.isCompleted) {
                 val start = runBlocking { deferred.await() }
-                if (start != null && start.isValid) {
+                if (start.isValid) {
                     entry.put("data", start.createTag(context, pos))
                     entry.putBoolean("completed", true)
                 } else continue
@@ -241,24 +274,14 @@ object StructureTaskQueue {
     }
 
     @JvmStatic
-    fun createPlaceholder(structure: Structure, pos: ChunkPos): StructureStart {
-        return MinecraftAdapter.createPlaceholder(structure, pos)
-    }
-
-    @JvmStatic
-    fun replacePlaceholders(level: ServerLevel, chunk: ChunkAccess) {
-        val dimension = level.dimension().location()
-        val dimensionTasks = tasks[dimension] ?: return
-        MinecraftAdapter.replacePlaceholders(level, chunk, dimensionTasks)
-    }
-
-    @JvmStatic
     fun awaitAll(dimension: ResourceLocation, currentChunk: ChunkPos, radius: Int) {
         val dimensionTasks = tasks[dimension] ?: return
         val tasksToWait = dimensionTasks.filter { (key, _) ->
             val pos = key.second
             abs(pos.x - currentChunk.x) <= radius && abs(pos.z - currentChunk.z) <= radius
         }.values
+
+        if (tasksToWait.isEmpty()) return
 
         runBlocking {
             tasksToWait.forEach { it.await() }
