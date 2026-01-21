@@ -519,6 +519,7 @@ cloche {
                 it.jvmArguments(
                     "-Dmixin.debug.verbose=true",
                     "-Dmixin.debug.export=true",
+                    "-Dmixin.debug.countInjections=true",
                     "-Dclasstransform.dumpClasses=true"
                 )
             }

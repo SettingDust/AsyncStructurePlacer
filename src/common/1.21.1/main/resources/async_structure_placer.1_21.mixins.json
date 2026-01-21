@@ -6,6 +6,7 @@
   "refmap": "async_structure_placer.1_21.refmap.json",
   "mixins": [
     "ChunkGeneratorMixin",
+    "ChunkSerializerMixin",
     "StructureManagerMixin"
   ],
   "client": [
