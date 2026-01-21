@@ -24,6 +24,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import settingdust.async_structure_placer.AsyncStructurePlacer;
+import settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawPlanner;
 import settingdust.async_structure_placer.mixin.StructureManagerAccessor;
 import settingdust.async_structure_placer.util.StructureTaskQueue;
 import settingdust.async_structure_placer.v1_20.util.PlannedStructureData;
@@ -67,10 +68,6 @@ public abstract class ChunkGeneratorMixin {
         if (level == null) return;
 
         PlannedStructureData.get(level, generator, structureTemplateManager);
-
-        if (pos.x % 16 == 0 && pos.z % 16 == 0) {
-            StructureTaskQueue.cleanup(level.dimension().location(), pos, 32);
-        }
     }
 
     @WrapMethod(method = "tryGenerateStructure")
@@ -91,32 +88,40 @@ public abstract class ChunkGeneratorMixin {
         if (accessor instanceof ServerLevel) level = (ServerLevel) accessor;
         else if (accessor instanceof WorldGenLevel) level = ((WorldGenLevel) accessor).getLevel();
 
-        if (level != null) {
-            ResourceLocation dimension = level.dimension().location();
-            Structure structure = entry.structure().value();
-            Deferred<StructureStart> deferred = StructureTaskQueue.get(dimension, structure, chunkPos);
+        // Set ServerLevel in ThreadLocal for AsyncJigsawPlanner
+        AsyncJigsawPlanner.setCurrentLevel(level);
+        
+        try {
+            if (level != null) {
+                ResourceLocation dimension = level.dimension().location();
+                Structure structure = entry.structure().value();
+                Deferred<StructureStart> deferred = StructureTaskQueue.get(dimension, structure, chunkPos);
 
-            if (deferred != null) {
-                if (!deferred.isCompleted()) {
-                    AsyncStructurePlacer.LOGGER.info("Waiting for {} at {} to complete for chunk generation", structure, chunkPos);
-                }
-                StructureStart start = StructureTaskQueue.await(deferred);
-                if (start != null && start.isValid()) {
-                    structureManager.setStartForStructure(sectionPos, structure, start, chunk);
-                    StructureTaskQueue.remove(dimension, structure, chunkPos);
-                    return true;
+                if (deferred != null) {
+                    if (!deferred.isCompleted()) {
+                        AsyncStructurePlacer.LOGGER.info("Waiting for {} at {} to complete for chunk generation", structure, chunkPos);
+                    }
+                    StructureStart start = StructureTaskQueue.await(deferred);
+                    if (start != null && start.isValid()) {
+                        structureManager.setStartForStructure(sectionPos, structure, start, chunk);
+                        StructureTaskQueue.remove(dimension, structure, chunkPos);
+                        return true;
+                    }
                 }
             }
+            return original.call(
+                    entry,
+                    structureManager,
+                    registryAccess,
+                    random,
+                    structureTemplateManager,
+                    seed,
+                    chunk,
+                    chunkPos,
+                    sectionPos);
+        } finally {
+            // Clear ThreadLocal
+            AsyncJigsawPlanner.setCurrentLevel(null);
         }
-        return original.call(
-                entry,
-                structureManager,
-                registryAccess,
-                random,
-                structureTemplateManager,
-                seed,
-                chunk,
-                chunkPos,
-                sectionPos);
     }
 }

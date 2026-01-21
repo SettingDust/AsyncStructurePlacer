@@ -18,6 +18,7 @@ import net.minecraft.world.level.levelgen.structure.StructureStart
 import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
 import settingdust.async_structure_placer.AsyncStructurePlacer
+import settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawPlanner
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
@@ -60,9 +61,9 @@ object StructureTaskQueue {
                             
                 AsyncStructurePlacer.LOGGER.debug("Player {} moved to {}, triggering prediction in radius 12 around {}", player.name.string, currentPos, currentPos)
                             
-                // 预测半径设为 12 区块
+                // Predict radius set to 12 chunks
                 val radius = 12
-                cleanup(dimension, currentPos, 32)
+                cleanup(dimension, listOf(currentPos), 32)
                 queuePrediction(
                     level,
                     generator,
@@ -80,11 +81,13 @@ object StructureTaskQueue {
             }
         }
 
-        // 每 300 ticks 清理一次远处的任务
+        // Every 300 ticks cleanup distant tasks
         if (level.server.tickCount % 300 == 0) {
-            for (player in players) {
-                cleanup(dimension, player.chunkPosition(), 32)
-            }
+            // Collect all player positions
+            val playerPositions = players.map { it.chunkPosition() }
+            // Cleanup tasks that are far from ALL players (union logic)
+            cleanup(dimension, playerPositions, 32)
+            AsyncJigsawPlanner.cleanup(playerPositions, 32)
         }
     }
 
@@ -133,9 +136,9 @@ object StructureTaskQueue {
                 launch {
                     val start = deferred.await()
                     if (start.isValid) {
-                        MinecraftAdapter.touchStructureStarts(level, info.pos)
+                        ChunkAdapter.touchStructureStarts(level, info.pos)
                         level.server.execute {
-                            val chunk = MinecraftAdapter.getStructureStartsChunk(level, info.pos)
+                            val chunk = ChunkAdapter.getStructureStartsChunk(level, info.pos)
                             if (chunk != null) {
                                 chunk.setStartForStructure(structure, start)
                                 markDirty(dimension)
@@ -185,10 +188,14 @@ object StructureTaskQueue {
     }
 
     @JvmStatic
-    fun cleanup(dimension: ResourceLocation, currentChunk: ChunkPos, radius: Int) {
+    fun cleanup(dimension: ResourceLocation, positions: List<ChunkPos>, radius: Int) {
+        if (positions.isEmpty()) return
         val dimensionTasks = tasks[dimension] ?: return
-        val removed = dimensionTasks.keys.removeIf { (_, pos) ->
-            abs(pos.x - currentChunk.x) > radius || abs(pos.z - currentChunk.z) > radius
+        val removed = dimensionTasks.keys.removeIf { (_, taskPos) ->
+            // Remove only if beyond radius from ALL positions (union logic)
+            positions.all { playerPos ->
+                abs(taskPos.x - playerPos.x) > radius || abs(taskPos.z - playerPos.z) > radius
+            }
         }
         if (removed) markDirty(dimension)
     }
@@ -254,7 +261,7 @@ object StructureTaskQueue {
                     dimensionTasks[structure to pos] = CompletableDeferred(start)
                 }
             } else {
-                // 如果之前没完成，重启后重新开始生成
+                // If not completed before, restart generation after reload
                 getOrStart(dimension, structure, pos) {
                     structure.generate(
                         context.registryAccess(),
@@ -265,7 +272,7 @@ object StructureTaskQueue {
                         seed,
                         pos,
                         0,
-                        MinecraftAdapter.getEmptyChunk(level, pos)!!,
+                        ChunkAdapter.getEmptyChunk(level, pos)!!,
                         { structure.biomes().contains(it) }
                     )
                 }

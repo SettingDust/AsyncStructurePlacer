@@ -1,6 +1,9 @@
 package settingdust.async_structure_placer.fabric
 
+import net.minecraft.core.Registry
+import net.minecraft.core.registries.BuiltInRegistries
 import settingdust.async_structure_placer.AsyncStructurePlacer
+import settingdust.async_structure_placer.AsyncStructurePlacerStructureTypes
 import settingdust.async_structure_placer.util.Entrypoint
 
 object AsyncStructurePlacerFabric {
@@ -10,6 +13,9 @@ object AsyncStructurePlacerFabric {
     }
 
     fun init() {
+        AsyncStructurePlacerStructureTypes.register { id, structureType ->
+            Registry.register(BuiltInRegistries.STRUCTURE_TYPE, id, structureType)
+        }
         Entrypoint.init()
     }
 

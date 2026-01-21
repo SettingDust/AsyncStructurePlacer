@@ -194,6 +194,8 @@ cloche {
         val fabric121 = fabric("fabric:1.21") {
             minecraftVersion = "1.21.1"
 
+            runs { client() }
+
             metadata {
                 dependency {
                     modId = "minecraft"
@@ -315,6 +317,8 @@ cloche {
             minecraftVersion = "1.20.1"
             loaderVersion = "47.4.4"
 
+            runs { client() }
+
             metadata {
                 modLoader = "klf"
                 loaderVersion {
@@ -417,6 +421,8 @@ cloche {
         val neoforge121 = neoforge("neoforge:1.21") {
             minecraftVersion = "1.21.1"
             loaderVersion = "21.1.192"
+
+            runs { client() }
 
             metadata {
                 modLoader = "klf"

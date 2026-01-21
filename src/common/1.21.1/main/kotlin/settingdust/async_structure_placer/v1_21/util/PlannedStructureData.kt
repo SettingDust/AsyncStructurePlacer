@@ -32,6 +32,7 @@ class PlannedStructureData(
                 DATA_ID
             )
             StructureTaskQueue.registerDirtyCallback(level.dimension().location()) { data.setDirty() }
+            settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawPlanner.registerDirtyCallback(level.dimension().location()) { data.setDirty() }
             return data
         }
 
@@ -55,6 +56,7 @@ class PlannedStructureData(
                 generator,
                 structureTemplateManager
             )
+            settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawPlanner.load(level.dimension().location(), context, tag, level, generator, structureTemplateManager)
             return data
         }
     }
@@ -71,6 +73,12 @@ class PlannedStructureData(
         val saved = StructureTaskQueue.save(level.dimension().location(), context)
         if (saved.contains("tasks")) {
             tag.put("tasks", saved.getList("tasks", Tag.TAG_COMPOUND.toInt()))
+        }
+        
+        // Save AsyncJigsawPlanner tasks
+        val planningSaved = settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawPlanner.save(level.dimension().location(), context)
+        if (planningSaved.contains("planning_tasks")) {
+            tag.put("planning_tasks", planningSaved.getList("planning_tasks", Tag.TAG_COMPOUND.toInt()))
         }
         return tag
     }
