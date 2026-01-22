@@ -223,7 +223,7 @@ object StreamingPlacer {
                 level.structureManager(),
                 level.chunkSource.generator,
                 pieceRandom,
-                chunkBox,  // 使用 chunkBox 而不是 piece.boundingBox
+                chunkBox,
                 chunkPos,
                 piece.boundingBox.center
             )

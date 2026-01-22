@@ -28,11 +28,7 @@ import net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement
 import net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
-import net.minecraft.world.phys.AABB
-import net.minecraft.world.phys.shapes.BooleanOp
-import net.minecraft.world.phys.shapes.Shapes
-import net.minecraft.world.phys.shapes.VoxelShape
-import org.apache.commons.lang3.mutable.MutableObject
+import settingdust.async_structure_placer.util.SpatialCollisionDetector
 import java.util.*
 
 /**
@@ -168,20 +164,17 @@ object CustomJigsawPlacement {
         // Continue placing children if max depth > 0
         if (maxDepth > 0) {
             val adjustedY = yPos + offset.y
-            val freeShape = Shapes.join(
-                Shapes.create(
-                    AABB(
-                        (centerX - maxDistanceFromCenter).toDouble(),
-                        (adjustedY - maxDistanceFromCenter).toDouble(),
-                        (centerZ - maxDistanceFromCenter).toDouble(),
-                        (centerX + maxDistanceFromCenter + 1).toDouble(),
-                        (adjustedY + maxDistanceFromCenter + 1).toDouble(),
-                        (centerZ + maxDistanceFromCenter + 1).toDouble()
-                    )
-                ),
-                Shapes.create(AABB.of(boundingBox)),
-                BooleanOp.ONLY_FIRST
-            )
+            // Initialize spatial collision detector with structure bounds
+            val boundMinX = centerX - maxDistanceFromCenter
+            val boundMaxX = centerX + maxDistanceFromCenter + 1
+            val boundMinY = adjustedY - maxDistanceFromCenter
+            val boundMaxY = adjustedY + maxDistanceFromCenter + 1
+            val boundMinZ = centerZ - maxDistanceFromCenter
+            val boundMaxZ = centerZ + maxDistanceFromCenter + 1
+            
+            val collisionDetector = SpatialCollisionDetector(boundMinX, boundMinZ, boundMaxX, boundMaxZ, boundMinY, boundMaxY)
+            // Insert first piece into collision detector
+            collisionDetector.insert(boundingBox)
 
             if (asyncRemaining) {
                 // Async mode: spawn coroutine for remaining pieces
@@ -196,7 +189,7 @@ object CustomJigsawPlacement {
                         random,
                         poolRegistry,
                         firstPiece,
-                        MutableObject(freeShape),
+                        collisionDetector,
                         { piece -> onPieceGenerated(piece, false) }  // isFirst=false for remaining
                     )
                 }
@@ -212,7 +205,7 @@ object CustomJigsawPlacement {
                     random,
                     poolRegistry,
                     firstPiece,
-                    MutableObject(freeShape),
+                    collisionDetector,
                     { piece -> onPieceGenerated(piece, false) }  // isFirst=false for remaining
                 )
             }
@@ -254,7 +247,7 @@ object CustomJigsawPlacement {
         random: RandomSource,
         pools: Registry<StructureTemplatePool>,
         startPiece: PoolElementStructurePiece,
-        free: MutableObject<VoxelShape>,
+        collisionDetector: SpatialCollisionDetector,
         onPieceGenerated: (PoolElementStructurePiece) -> Unit
     ) {
         val placer = Placer(
@@ -262,12 +255,12 @@ object CustomJigsawPlacement {
             random, onPieceGenerated
         )
 
-        placer.placing.addLast(PieceState(startPiece, free, 0))
+        placer.placing.addLast(PieceState(startPiece, collisionDetector, 0))
 
         while (placer.placing.isNotEmpty()) {
             val state = placer.placing.removeFirst()
             placer.tryPlacingChildren(
-                state.piece, state.free, state.depth, useExpansionHack,
+                state.piece, state.collisionDetector, state.depth, useExpansionHack,
                 level, randomState
             )
         }
@@ -275,7 +268,7 @@ object CustomJigsawPlacement {
 
     private data class PieceState(
         val piece: PoolElementStructurePiece,
-        val free: MutableObject<VoxelShape>,
+        val collisionDetector: SpatialCollisionDetector,
         val depth: Int
     )
 
@@ -294,7 +287,7 @@ object CustomJigsawPlacement {
 
         fun tryPlacingChildren(
             piece: PoolElementStructurePiece,
-            free: MutableObject<VoxelShape>,
+            collisionDetector: SpatialCollisionDetector,
             depth: Int,
             useExpansionHack: Boolean,
             level: LevelHeightAccessor,
@@ -305,7 +298,6 @@ object CustomJigsawPlacement {
             val rotation = piece.rotation
             val projection = element.projection
             val rigid = projection == StructureTemplatePool.Projection.RIGID
-            val cachedFree = MutableObject<VoxelShape>()
             val boundingBox = piece.boundingBox
             val minY = boundingBox.minY()
 
@@ -341,14 +333,6 @@ object CustomJigsawPlacement {
                 }
 
                 val targetInside = boundingBox.isInside(targetPos)
-                val freeShape: MutableObject<VoxelShape> = if (targetInside) {
-                    if (cachedFree.value == null) {
-                        cachedFree.value = Shapes.create(AABB.of(boundingBox))
-                    }
-                    cachedFree
-                } else {
-                    free
-                }
 
                 val templates = Lists.newArrayList<StructurePoolElement>()
                 if (depth != maxDepth) {
@@ -403,28 +387,27 @@ object CustomJigsawPlacement {
                                 val movedBox = newBox.moved(0, yMove, 0)
                                 val movedPos = newPiecePos.offset(0, yMove, 0)
 
-                                if (expansion > 0) {
+                                // Create collision box for expansion hack
+                                val collisionBox = if (expansion > 0) {
                                     val expandedHeight = Math.max(expansion + 1, movedBox.maxY() - movedBox.minY())
-                                    movedBox.encapsulate(
-                                        BlockPos(
-                                            movedBox.minX(),
-                                            movedBox.minY() + expandedHeight,
-                                            movedBox.minZ()
-                                        )
+                                    // Create new expanded box for collision check WITHOUT modifying movedBox
+                                    BoundingBox(
+                                        movedBox.minX(),
+                                        movedBox.minY(),
+                                        movedBox.minZ(),
+                                        movedBox.maxX(),
+                                        movedBox.minY() + expandedHeight,
+                                        movedBox.maxZ()
                                     )
+                                } else {
+                                    movedBox
                                 }
 
-                                if (!Shapes.joinIsNotEmpty(
-                                        freeShape.value,
-                                        Shapes.create(AABB.of(movedBox).deflate(0.25)),
-                                        BooleanOp.ONLY_SECOND
-                                    )
-                                ) {
-                                    freeShape.value = Shapes.joinUnoptimized(
-                                        freeShape.value,
-                                        Shapes.create(AABB.of(movedBox)),
-                                        BooleanOp.ONLY_FIRST
-                                    )
+                                // Collision detection using Octree with expanded box
+                                // Insert uses original movedBox to avoid blocking future placements
+                                if (!collisionDetector.intersects(collisionBox)) {
+                                    // Insert ORIGINAL box (not expanded) into collision detector
+                                    collisionDetector.insert(movedBox)
 
                                     val pieceGroundDelta = piece.groundLevelDelta
                                     val newGroundDelta = if (templateRigid) {
@@ -469,7 +452,7 @@ object CustomJigsawPlacement {
                                     onPieceGenerated(newPiece)
 
                                     if (depth + 1 <= maxDepth) {
-                                        placing.addLast(PieceState(newPiece, freeShape, depth + 1))
+                                        placing.addLast(PieceState(newPiece, collisionDetector, depth + 1))
                                     }
 
                                     // Found a valid placement, move to next jigsaw

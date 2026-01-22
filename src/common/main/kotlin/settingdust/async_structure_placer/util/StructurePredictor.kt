@@ -38,7 +38,6 @@ object StructurePredictor {
         structureTemplateManager: StructureTemplateManager,
         heightAccessor: LevelHeightAccessor
     ): List<StructureInfo> {
-        val biomeSource = generator.biomeSource
         val possibleSets = state.possibleStructureSets()
 
         return possibleSets.asFlow().concurrent().flatMap { holder ->
