@@ -18,10 +18,6 @@ class ChunkAdapter : ChunkAdapter {
     override fun getStructureStartsChunk(level: ServerLevel, pos: ChunkPos): ChunkAccess? {
         return level.chunkSource.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS, true)
     }
-    
-    override fun getStructureReferencesChunk(level: ServerLevel, pos: ChunkPos): ChunkAccess? {
-        return level.chunkSource.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_REFERENCES, true)
-    }
 
     override fun isStructureStartsOrAfter(chunk: ChunkAccess): Boolean {
         return chunk.status.isOrAfter(ChunkStatus.STRUCTURE_STARTS)

@@ -1,7 +1,6 @@
-package settingdust.async_structure_placer.util
+package settingdust.async_structure_placer.structure_predictor
 
 import kotlinx.coroutines.flow.asFlow
-import kotlinx.coroutines.flow.emptyFlow
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Holder
 import net.minecraft.core.RegistryAccess
@@ -14,11 +13,17 @@ import net.minecraft.world.level.levelgen.RandomState
 import net.minecraft.world.level.levelgen.WorldgenRandom
 import net.minecraft.world.level.levelgen.structure.Structure
 import net.minecraft.world.level.levelgen.structure.StructureSet.StructureSelectionEntry
-import net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStructurePlacement
-import net.minecraft.world.level.levelgen.structure.placement.RandomSpreadStructurePlacement
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
+import settingdust.async_structure_placer.AsyncStructurePlacer
+import settingdust.async_structure_placer.util.StructurePlacementStrategyRegistry
+import settingdust.async_structure_placer.util.concurrent
+import settingdust.async_structure_placer.util.flatMap
+import settingdust.async_structure_placer.util.toList
+import java.util.concurrent.ConcurrentHashMap
 
 object StructurePredictor {
+    private val warnedPlacements = ConcurrentHashMap.newKeySet<Class<*>>()
+
     data class StructureInfo(
         val pos: ChunkPos,
         val holder: Holder<Structure>,
@@ -66,22 +71,30 @@ object StructurePredictor {
                 }
             }
 
-            if (placement is ConcentricRingsStructurePlacement) {
-                val ring = state.getRingPositionsFor(placement) ?: return@flatMap emptyFlow()
-                for (cp in ring) {
+            val strategy = StructurePlacementStrategyRegistry.get(placement::class.java)
+            if (strategy != null) {
+                val potentialChunks = strategy.getPotentialChunks(
+                    placement,
+                    state,
+                    seed,
+                    minChunkX,
+                    minChunkZ,
+                    maxChunkX,
+                    maxChunkZ
+                )
+                for (cp in potentialChunks) {
                     processChunk(cp)
                 }
-            } else if (placement is RandomSpreadStructurePlacement) {
-                val spacing = placement.spacing()
-                val startI = Math.floorDiv(minChunkX, spacing)
-                val endI = Math.floorDiv(maxChunkX, spacing)
-                val startJ = Math.floorDiv(minChunkZ, spacing)
-                val endJ = Math.floorDiv(maxChunkZ, spacing)
-
-                for (i in startI..endI) {
-                    for (j in startJ..endJ) {
-                        val candidate = placement.getPotentialStructureChunk(seed, i * spacing, j * spacing)
-                        processChunk(candidate)
+            } else {
+                // Fallback: iterate all chunks in range if no strategy is available
+                // This is slow, so we should warn about it (maybe once per placement type)
+                val type = placement::class.java
+                if (warnedPlacements.add(type)) {
+                    AsyncStructurePlacer.LOGGER.warn("No optimization strategy found for structure placement type: {}. Using slow fallback.", type.name)
+                }
+                for (x in minChunkX..maxChunkX) {
+                    for (z in minChunkZ..maxChunkZ) {
+                        processChunk(ChunkPos(x, z))
                     }
                 }
             }

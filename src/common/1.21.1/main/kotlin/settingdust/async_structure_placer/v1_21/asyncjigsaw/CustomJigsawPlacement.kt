@@ -3,7 +3,6 @@ package settingdust.async_structure_placer.v1_21.asyncjigsaw
 import com.google.common.collect.Lists
 import com.mojang.logging.LogUtils
 import kotlinx.coroutines.*
-import kotlinx.coroutines.sync.Semaphore
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Holder
 import net.minecraft.core.Registry
@@ -29,8 +28,8 @@ import net.minecraft.world.level.levelgen.structure.templatesystem.LiquidSetting
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
 import settingdust.async_structure_placer.util.SpatialCollisionDetector
+import settingdust.async_structure_placer.util.TieredTaskScheduler
 import java.util.*
-import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
  * Custom Jigsaw placement logic with streaming piece generation
@@ -280,82 +279,45 @@ object CustomJigsawPlacement {
     ) = coroutineScope {
         // Limit max concurrent branches to avoid resource exhaustion
         val maxConcurrentBranches = 32
-        val branchSemaphore = Semaphore(maxConcurrentBranches)
+        val scheduler = TieredTaskScheduler<PlacementTask>(maxDepth, maxConcurrentBranches)
 
-        val placer = TieredPlacer(
+        val worker = PlacementWorker(
             pools, maxDepth, chunkGenerator, structureTemplateManager,
-            onPieceGenerated, branchSemaphore
+            level, randomState, aliasLookup, liquidSettings,
+            onPieceGenerated, seed, useExpansionHack, collisionDetector
         )
 
-        placer.place(
-            startPiece, collisionDetector, useExpansionHack,
-            level, randomState, aliasLookup, liquidSettings, null, seed
-        )
+        val initialTasks = worker.collectTasksFromPiece(startPiece, 0)
+
+        scheduler.execute(initialTasks) { task ->
+            worker.processTask(task)
+        }
     }
 
     /**
-     * Tiered placer that executes placement tasks layer by layer
-     * Ensures all tasks at depth N are completed before starting depth N+1
+     * Worker class that handles the business logic of jigsaw placement
+     * Decoupled from scheduling logic
      */
-    private class TieredPlacer(
+    private class PlacementWorker(
         private val pools: Registry<StructureTemplatePool>,
         private val maxDepth: Int,
         private val chunkGenerator: ChunkGenerator,
         private val structureTemplateManager: StructureTemplateManager,
+        private val level: LevelHeightAccessor,
+        private val randomState: RandomState,
+        private val poolAliasLookup: PoolAliasLookup,
+        private val liquidSettings: LiquidSettings,
         private val onPieceGenerated: (PoolElementStructurePiece) -> Unit,
-        private val branchSemaphore: Semaphore
+        private val seed: Long,
+        private val useExpansionHack: Boolean,
+        private val collisionDetector: SpatialCollisionDetector
     ) {
-
-        suspend fun place(
-            startPiece: PoolElementStructurePiece,
-            collisionDetector: SpatialCollisionDetector,
-            useExpansionHack: Boolean,
-            level: LevelHeightAccessor,
-            randomState: RandomState,
-            poolAliasLookup: PoolAliasLookup,
-            liquidSettings: LiquidSettings,
-            playerPos: BlockPos?,
-            seed: Long
-        ) = coroutineScope {
-            // Initial collection of tasks from the start piece (depth 0 -> generates depth 1 tasks)
-            var currentLayerTasks = collectTasksFromPiece(startPiece, seed, 0)
-            var currentDepth = 0
-
-            while (currentDepth < maxDepth && currentLayerTasks.isNotEmpty()) {
-                val nextLayerTasks = ConcurrentLinkedQueue<PlacementTask>()
-                
-                LOGGER.info("Processing depth {} with {} tasks", currentDepth + 1, currentLayerTasks.size)
-
-                val jobs = currentLayerTasks.map { task ->
-                    launch {
-                        branchSemaphore.acquire()
-                        try {
-                            val newTasks = processTask(
-                                task, collisionDetector, useExpansionHack,
-                                level, randomState, poolAliasLookup, liquidSettings, playerPos, seed
-                            )
-                            nextLayerTasks.addAll(newTasks)
-                        } finally {
-                            branchSemaphore.release()
-                        }
-                    }
-                }
-
-                // Wait for all tasks in current layer to complete
-                jobs.joinAll()
-
-                // Move to next layer
-                currentLayerTasks = nextLayerTasks.toList()
-                currentDepth++
-            }
-        }
 
         /**
          * Collect potential placement tasks from a piece
          */
-        private fun collectTasksFromPiece(
+        fun collectTasksFromPiece(
             piece: PoolElementStructurePiece,
-            seed: Long,
             depth: Int
         ): List<PlacementTask> {
             val element = piece.element
@@ -387,17 +349,7 @@ object CustomJigsawPlacement {
          * Process a single jigsaw task
          * Returns list of new tasks generated by the placed piece
          */
-        private fun processTask(
-            task: PlacementTask,
-            collisionDetector: SpatialCollisionDetector,
-            useExpansionHack: Boolean,
-            level: LevelHeightAccessor,
-            randomState: RandomState,
-            poolAliasLookup: PoolAliasLookup,
-            liquidSettings: LiquidSettings,
-            playerPos: BlockPos?,
-            seed: Long
-        ): List<PlacementTask> {
+        fun processTask(task: PlacementTask): List<PlacementTask> {
             val jigsaw = task.jigsaw
             val parentPiece = task.parentPiece
             val depth = task.depth
@@ -555,7 +507,7 @@ object CustomJigsawPlacement {
                                 
                                 // Collect new tasks from this piece for next layer
                                 if (depth + 1 < maxDepth) {
-                                    return collectTasksFromPiece(newPiece, seed, depth + 1)
+                                    return collectTasksFromPiece(newPiece, depth + 1)
                                 }
                                 return emptyList()
                             }

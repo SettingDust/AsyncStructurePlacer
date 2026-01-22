@@ -1,4 +1,4 @@
-package settingdust.async_structure_placer.util
+package settingdust.async_structure_placer.structure_predictor
 
 import kotlinx.coroutines.*
 import net.minecraft.core.RegistryAccess
@@ -18,26 +18,23 @@ import net.minecraft.world.level.levelgen.structure.StructureStart
 import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
 import settingdust.async_structure_placer.AsyncStructurePlacer
-import settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawPlanner
-import java.util.concurrent.ConcurrentHashMap
+import settingdust.async_structure_placer.async_jigsaw.AsyncJigsawPlanner
+import settingdust.async_structure_placer.util.AsyncStructureContext
+import settingdust.async_structure_placer.util.ChunkAdapter
+import settingdust.async_structure_placer.util.MinecraftAdapter
 import kotlin.math.abs
 
 object StructureTaskQueue {
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
-    private val tasks =
-        ConcurrentHashMap<ResourceLocation, ConcurrentHashMap<Pair<Structure, ChunkPos>, Deferred<StructureStart>>>()
-    private val dirtyCallbacks = ConcurrentHashMap<ResourceLocation, () -> Unit>()
 
     @JvmStatic
     fun registerDirtyCallback(dimension: ResourceLocation, callback: () -> Unit) {
-        dirtyCallbacks[dimension] = callback
+        AsyncStructureContext.get(dimension).setDirtyCallback(callback)
     }
 
     private fun markDirty(dimension: ResourceLocation) {
-        dirtyCallbacks[dimension]?.invoke()
+        AsyncStructureContext.get(dimension).markDirty()
     }
-
-    private val playerLastPositions = ConcurrentHashMap<ResourceLocation, MutableMap<java.util.UUID, ChunkPos>>()
 
     @JvmStatic
     fun tick(level: ServerLevel) {
@@ -50,7 +47,8 @@ object StructureTaskQueue {
         val registryAccess = level.registryAccess()
         val structureTemplateManager = level.server.structureManager
 
-        val lastPositions = playerLastPositions.getOrPut(dimension) { mutableMapOf() }
+        val context = AsyncStructureContext.get(dimension)
+        val lastPositions = context.playerLastPositions
 
         for (player in players) {
             val currentPos = player.chunkPosition()
@@ -87,7 +85,8 @@ object StructureTaskQueue {
             val playerPositions = players.map { it.chunkPosition() }
             // Cleanup tasks that are far from ALL players (union logic)
             cleanup(dimension, playerPositions, 32)
-            AsyncJigsawPlanner.cleanup(playerPositions, 32)
+            // Use the new overloaded method in AsyncJigsawPlanner
+            AsyncJigsawPlanner.cleanup(dimension, playerPositions, 32)
         }
     }
 
@@ -136,11 +135,12 @@ object StructureTaskQueue {
                 launch {
                     val start = deferred.await()
                     if (start.isValid) {
-                        ChunkAdapter.touchStructureStarts(level, info.pos)
+                        ChunkAdapter.Companion.touchStructureStarts(level, info.pos)
                         level.server.execute {
-                            val chunk = ChunkAdapter.getStructureStartsChunk(level, info.pos)
+                            val chunk = ChunkAdapter.Companion.getStructureStartsChunk(level, info.pos)
                             if (chunk != null) {
                                 chunk.setStartForStructure(structure, start)
+                                chunk.isUnsaved = true
                                 markDirty(dimension)
                             }
                         }
@@ -157,7 +157,8 @@ object StructureTaskQueue {
         pos: ChunkPos,
         factory: suspend () -> StructureStart
     ): Deferred<StructureStart> {
-        val dimensionTasks = tasks.getOrPut(dimension) { ConcurrentHashMap() }
+        val context = AsyncStructureContext.get(dimension)
+        val dimensionTasks = context.predictionTasks
         var newlyAdded = false
         val deferred = dimensionTasks.getOrPut(structure to pos) {
             newlyAdded = true
@@ -178,11 +179,11 @@ object StructureTaskQueue {
 
     @JvmStatic
     fun get(dimension: ResourceLocation, structure: Structure, pos: ChunkPos): Deferred<StructureStart>? =
-        tasks[dimension]?.get(structure to pos)
+        AsyncStructureContext.get(dimension).predictionTasks[structure to pos]
 
     @JvmStatic
     fun remove(dimension: ResourceLocation, structure: Structure, pos: ChunkPos) {
-        if (tasks[dimension]?.remove(structure to pos) != null) {
+        if (AsyncStructureContext.get(dimension).predictionTasks.remove(structure to pos) != null) {
             markDirty(dimension)
         }
     }
@@ -190,7 +191,8 @@ object StructureTaskQueue {
     @JvmStatic
     fun cleanup(dimension: ResourceLocation, positions: List<ChunkPos>, radius: Int) {
         if (positions.isEmpty()) return
-        val dimensionTasks = tasks[dimension] ?: return
+        val context = AsyncStructureContext.get(dimension)
+        val dimensionTasks = context.predictionTasks
         val removed = dimensionTasks.keys.removeIf { (_, taskPos) ->
             // Remove only if beyond radius from ALL positions (union logic)
             positions.all { playerPos ->
@@ -204,7 +206,7 @@ object StructureTaskQueue {
     fun save(dimension: ResourceLocation, context: StructurePieceSerializationContext): CompoundTag {
         val tag = CompoundTag()
         val list = ListTag()
-        val dimensionTasks = tasks[dimension] ?: return tag
+        val dimensionTasks = AsyncStructureContext.get(dimension).predictionTasks
         val structureRegistry = context.registryAccess().registryOrThrow(Registries.STRUCTURE)
 
         for (taskEntry in dimensionTasks.entries) {
@@ -244,7 +246,7 @@ object StructureTaskQueue {
         structureTemplateManager: StructureTemplateManager
     ) {
         val list = tag.getList("tasks", Tag.TAG_COMPOUND.toInt())
-        val dimensionTasks = tasks.getOrPut(dimension) { ConcurrentHashMap() }
+        val dimensionTasks = AsyncStructureContext.get(dimension).predictionTasks
         val structureRegistry = context.registryAccess().registryOrThrow(Registries.STRUCTURE)
         val seed = level.seed
 
@@ -267,12 +269,12 @@ object StructureTaskQueue {
                         context.registryAccess(),
                         generator,
                         generator.biomeSource,
-                        MinecraftAdapter.getRandomState(level),
+                        MinecraftAdapter.Companion.getRandomState(level),
                         structureTemplateManager,
                         seed,
                         pos,
                         0,
-                        ChunkAdapter.getEmptyChunk(level, pos)!!,
+                        ChunkAdapter.Companion.getEmptyChunk(level, pos)!!,
                         { structure.biomes().contains(it) }
                     )
                 }
@@ -282,7 +284,7 @@ object StructureTaskQueue {
 
     @JvmStatic
     fun awaitAll(dimension: ResourceLocation, currentChunk: ChunkPos, radius: Int) {
-        val dimensionTasks = tasks[dimension] ?: return
+        val dimensionTasks = AsyncStructureContext.get(dimension).predictionTasks
         val tasksToWait = dimensionTasks.filter { (key, _) ->
             val pos = key.second
             abs(pos.x - currentChunk.x) <= radius && abs(pos.z - currentChunk.z) <= radius

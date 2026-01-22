@@ -1,7 +1,8 @@
-package settingdust.async_structure_placer.asyncjigsaw
+package settingdust.async_structure_placer.async_jigsaw
 
 import kotlinx.coroutines.Job
 import net.minecraft.core.BlockPos
+import net.minecraft.world.level.levelgen.WorldGenerationContext
 import net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece
 import net.minecraft.world.level.levelgen.structure.Structure
 
@@ -34,4 +35,23 @@ interface AsyncJigsawAdapter {
         startPos: BlockPos,
         onPieceGenerated: (PoolElementStructurePiece, Boolean) -> Unit
     ): Job?
+
+    companion object {
+        fun calculateGenerationPoint(
+            structure: AsyncJigsawStructure,
+            context: Structure.GenerationContext,
+            startPos: BlockPos
+        ): BlockPos {
+            // Calculate starting height
+            val startY = structure.startHeight.sample(
+                context.random(),
+                WorldGenerationContext(
+                    context.chunkGenerator(),
+                    context.heightAccessor()
+                )
+            )
+
+            return BlockPos(startPos.x, startY, startPos.z)
+        }
+    }
 }

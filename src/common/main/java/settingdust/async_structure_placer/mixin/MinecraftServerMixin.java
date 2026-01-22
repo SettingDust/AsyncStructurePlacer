@@ -6,7 +6,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import settingdust.async_structure_placer.util.StructureTaskQueue;
+import settingdust.async_structure_placer.structure_predictor.StructureTaskQueue;
 
 import java.util.function.BooleanSupplier;
 

@@ -5,7 +5,7 @@ import net.minecraft.core.registries.Registries
 import net.minecraft.resources.ResourceKey
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.world.level.levelgen.structure.StructureType
-import settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawStructureType
+import settingdust.async_structure_placer.async_jigsaw.AsyncJigsawStructureType
 
 object AsyncStructurePlacerStructureTypes {
     val ASYNC_JIGSAW by lazy {

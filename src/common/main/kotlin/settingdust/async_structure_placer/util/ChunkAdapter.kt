@@ -8,15 +8,7 @@ import net.minecraft.world.level.chunk.ChunkAccess
  * Adapter for chunk-related operations that differ across Minecraft versions
  */
 interface ChunkAdapter {
-    companion object : ChunkAdapter by ServiceLoaderUtil.findService() {
-        /**
-         * Static method for Java Mixin compatibility
-         */
-        @JvmStatic
-        fun checkStructureStartsOrAfter(chunk: ChunkAccess): Boolean {
-            return isStructureStartsOrAfter(chunk)
-        }
-    }
+    companion object : ChunkAdapter by ServiceLoaderUtil.findService()
 
     /**
      * Touch structure starts phase for a chunk, ensuring it's loaded to that phase
@@ -32,11 +24,6 @@ interface ChunkAdapter {
      * Get chunk at STRUCTURE_STARTS phase
      */
     fun getStructureStartsChunk(level: ServerLevel, pos: ChunkPos): ChunkAccess?
-    
-    /**
-     * Get chunk at STRUCTURE_REFERENCES phase
-     */
-    fun getStructureReferencesChunk(level: ServerLevel, pos: ChunkPos): ChunkAccess?
 
     /**
      * Check if chunk status is at or after STRUCTURE_STARTS

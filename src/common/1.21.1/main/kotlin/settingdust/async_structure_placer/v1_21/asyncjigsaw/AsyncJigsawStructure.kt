@@ -5,48 +5,32 @@ import com.mojang.serialization.MapCodec
 import com.mojang.serialization.codecs.RecordCodecBuilder
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Holder
-import net.minecraft.core.RegistryAccess
-import net.minecraft.core.registries.Registries
 import net.minecraft.resources.ResourceLocation
-import net.minecraft.world.level.ChunkPos
-import net.minecraft.world.level.LevelHeightAccessor
-import net.minecraft.world.level.biome.Biome
-import net.minecraft.world.level.biome.BiomeSource
-import net.minecraft.world.level.chunk.ChunkGenerator
 import net.minecraft.world.level.levelgen.Heightmap
-import net.minecraft.world.level.levelgen.RandomState
-import net.minecraft.world.level.levelgen.WorldGenerationContext
 import net.minecraft.world.level.levelgen.heightproviders.HeightProvider
-import net.minecraft.world.level.levelgen.structure.StructureStart
 import net.minecraft.world.level.levelgen.structure.StructureType
 import net.minecraft.world.level.levelgen.structure.pools.DimensionPadding
-import net.minecraft.world.level.levelgen.structure.pools.EmptyPoolElement
 import net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool
 import net.minecraft.world.level.levelgen.structure.pools.alias.PoolAliasBinding
 import net.minecraft.world.level.levelgen.structure.pools.alias.PoolAliasLookup
 import net.minecraft.world.level.levelgen.structure.structures.JigsawStructure
 import net.minecraft.world.level.levelgen.structure.templatesystem.LiquidSettings
-import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
-import settingdust.async_structure_placer.AsyncStructurePlacer
-import settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawPlanner
-import settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawStructureType
-import settingdust.async_structure_placer.asyncjigsaw.MutableStructureStart
+import settingdust.async_structure_placer.async_jigsaw.AsyncJigsawStructureType
 import java.util.*
-import java.util.function.Predicate
-import settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawStructure as BaseAsyncJigsawStructure
+import settingdust.async_structure_placer.async_jigsaw.AsyncJigsawStructure as BaseAsyncJigsawStructure
 
 /**
  * 1.21.1 implementation of async Jigsaw structure
  */
 class AsyncJigsawStructure(
     settings: StructureSettings,
-    val startPool: Holder<StructureTemplatePool>,
-    val startJigsawName: Optional<ResourceLocation>,
-    val maxDepth: Int,
-    val startHeight: HeightProvider,
-    val useExpansionHack: Boolean,
-    val projectStartToHeightmap: Optional<Heightmap.Types>,
-    val maxDistanceFromCenter: Int,
+    override val startPool: Holder<StructureTemplatePool>,
+    override val startJigsawName: Optional<ResourceLocation>,
+    override val maxDepth: Int,
+    override val startHeight: HeightProvider,
+    override val useExpansionHack: Boolean,
+    override val projectStartToHeightmap: Optional<Heightmap.Types>,
+    override val maxDistanceFromCenter: Int,
     val poolAliases: List<PoolAliasBinding>,
     val dimensionPadding: DimensionPadding,
     val liquidSettings: LiquidSettings
@@ -74,83 +58,8 @@ class AsyncJigsawStructure(
         }
     }
 
-    override fun generate(
-        registryAccess: RegistryAccess,
-        chunkGenerator: ChunkGenerator,
-        biomeSource: BiomeSource,
-        randomState: RandomState,
-        structureTemplateManager: StructureTemplateManager,
-        seed: Long,
-        chunkPos: ChunkPos,
-        references: Int,
-        heightAccessor: LevelHeightAccessor,
-        validBiome: Predicate<Holder<Biome>>
-    ): StructureStart {
-        val context = GenerationContext(
-            registryAccess, chunkGenerator, biomeSource, randomState,
-            structureTemplateManager, seed, chunkPos, heightAccessor, validBiome
-        )
-
-        AsyncStructurePlacer.LOGGER.debug("Starting generation for async_jigsaw at {}", chunkPos)
-
-        // Capture ServerLevel from ThreadLocal NOW (before async)
-        val level = AsyncJigsawPlanner.getCurrentLevel()
-
-        // Create MutableStructureStart immediately
-        val mutableStart = MutableStructureStart(this, chunkPos, references)
-
-        // Synchronously generate first piece on main thread (for locate command)
-        // expandJigsaw will callback immediately for first piece, then continue async
-        AsyncJigsawPlanner.startPlanningSyncFirst(this, chunkPos, context, mutableStart, level)
-
-        if (mutableStart.pieces.isEmpty()) {
-            AsyncStructurePlacer.LOGGER.warn("No pieces generated for async_jigsaw at {}", chunkPos)
-            return StructureStart.INVALID_START
-        }
-
-        AsyncStructurePlacer.LOGGER.info("Generated async_jigsaw at {} with {} pieces (more may be added)", chunkPos, mutableStart.pieces.size)
-        return mutableStart
-    }
-
-    override fun findGenerationPoint(context: GenerationContext): Optional<GenerationStub> {
-        val chunkPos = context.chunkPos()
-        val random = context.random()
-        val registryAccess = context.registryAccess()
-    
-        // Pre-validation: Check if structure can be generated at this location
-        val poolRegistry = registryAccess.registryOrThrow(Registries.TEMPLATE_POOL)
-        val actualPool = startPool.unwrapKey()
-            .flatMap { poolRegistry.getOptional(it) }
-            .orElse(startPool.value())
-            
-        val randomTemplate = actualPool.getRandomTemplate(random)
-            
-        // If empty template, cannot generate here - return empty like vanilla
-        if (randomTemplate == EmptyPoolElement.INSTANCE) {
-            AsyncStructurePlacer.LOGGER.debug("Cannot generate async_jigsaw at {} - empty template", chunkPos)
-            return Optional.empty()
-        }
-    
-        AsyncStructurePlacer.LOGGER.debug("Validation passed for async_jigsaw at {}", chunkPos)
-    
-        // Calculate start position
-        val startY = startHeight.sample(
-            random,
-            WorldGenerationContext(context.chunkGenerator(), context.heightAccessor())
-        )
-            
-        val centerPos = BlockPos(chunkPos.minBlockX, startY, chunkPos.minBlockZ)
-            
-        // Return stub with placeholder callback - actual planning happens in generate()
-        return Optional.of(
-            GenerationStub(centerPos) { piecesBuilder ->
-                // This callback is not used when generate() is overridden
-                AsyncStructurePlacer.LOGGER.debug("GenerationStub callback invoked (should not happen with overridden generate)")
-            }
-        )
-    }
-
     override fun type(): StructureType<*> {
         return AsyncJigsawStructureType
     }
 }
+

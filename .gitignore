@@ -42,5 +42,6 @@ bin/
 run/*
 
 .qoder
+.trae
 
 .cache-proxy

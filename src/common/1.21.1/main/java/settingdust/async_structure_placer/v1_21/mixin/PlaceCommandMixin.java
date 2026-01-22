@@ -10,7 +10,7 @@ import net.minecraft.server.commands.PlaceCommand;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.levelgen.structure.Structure;
 import org.spongepowered.asm.mixin.Mixin;
-import settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawPlanner;
+import settingdust.async_structure_placer.async_jigsaw.AsyncJigsawPlanner;
 
 @Mixin(PlaceCommand.class)
 public class PlaceCommandMixin {

@@ -7,7 +7,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
-import settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawStructure;
+import settingdust.async_structure_placer.async_jigsaw.AsyncJigsawStructure;
 
 /**
  * Modify ChunkSerializer to allow larger structure reference distances for async structures

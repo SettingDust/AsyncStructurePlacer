@@ -2,17 +2,16 @@ package settingdust.async_structure_placer.v1_21.asyncjigsaw
 
 import kotlinx.coroutines.Job
 import net.minecraft.core.BlockPos
-import net.minecraft.world.level.levelgen.WorldGenerationContext
 import net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece
 import net.minecraft.world.level.levelgen.structure.Structure
-import settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawAdapter
+import settingdust.async_structure_placer.async_jigsaw.AsyncJigsawAdapter
 
 /**
  * 1.21.1 implementation of AsyncJigsaw adapter
  */
 class AsyncJigsawAdapter : AsyncJigsawAdapter {
     override fun expandJigsaw(
-        structure: settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawStructure,
+        structure: settingdust.async_structure_placer.async_jigsaw.AsyncJigsawStructure,
         context: Structure.GenerationContext,
         startPos: BlockPos,
         onPieceGenerated: (PoolElementStructurePiece) -> Unit
@@ -20,12 +19,7 @@ class AsyncJigsawAdapter : AsyncJigsawAdapter {
         val asyncStructure = structure as AsyncJigsawStructure
 
         // Calculate starting height
-        val startY = asyncStructure.startHeight.sample(
-            context.random(),
-            WorldGenerationContext(context.chunkGenerator(), context.heightAccessor())
-        )
-        
-        val actualStartPos = BlockPos(startPos.x, startY, startPos.z)
+        val actualStartPos = AsyncJigsawAdapter.calculateGenerationPoint(asyncStructure, context, startPos)
         
         // Call custom Jigsaw expansion with streaming callback
         CustomJigsawPlacement.expandJigsaw(
@@ -45,7 +39,7 @@ class AsyncJigsawAdapter : AsyncJigsawAdapter {
     }
     
     override fun expandJigsawSyncFirst(
-        structure: settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawStructure,
+        structure: settingdust.async_structure_placer.async_jigsaw.AsyncJigsawStructure,
         context: Structure.GenerationContext,
         startPos: BlockPos,
         onPieceGenerated: (PoolElementStructurePiece, Boolean) -> Unit
@@ -53,12 +47,7 @@ class AsyncJigsawAdapter : AsyncJigsawAdapter {
         val asyncStructure = structure as AsyncJigsawStructure
 
         // Calculate starting height
-        val startY = asyncStructure.startHeight.sample(
-            context.random(),
-            WorldGenerationContext(context.chunkGenerator(), context.heightAccessor())
-        )
-        
-        val actualStartPos = BlockPos(startPos.x, startY, startPos.z)
+        val actualStartPos = AsyncJigsawAdapter.calculateGenerationPoint(asyncStructure, context, startPos)
         
         // Call custom Jigsaw expansion with sync-first mode
         return CustomJigsawPlacement.expandJigsawSyncFirst(

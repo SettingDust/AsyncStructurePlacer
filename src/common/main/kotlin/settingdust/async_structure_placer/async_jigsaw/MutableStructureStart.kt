@@ -1,4 +1,4 @@
-package settingdust.async_structure_placer.asyncjigsaw
+package settingdust.async_structure_placer.async_jigsaw
 
 import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.levelgen.structure.BoundingBox

@@ -1,4 +1,4 @@
-package settingdust.async_structure_placer.asyncjigsaw
+package settingdust.async_structure_placer.async_jigsaw
 
 import net.minecraft.core.SectionPos
 import net.minecraft.server.level.ServerLevel
@@ -8,6 +8,7 @@ import net.minecraft.world.level.levelgen.WorldgenRandom
 import net.minecraft.world.level.levelgen.structure.BoundingBox
 import net.minecraft.world.level.levelgen.structure.StructurePiece
 import settingdust.async_structure_placer.AsyncStructurePlacer
+import settingdust.async_structure_placer.util.AsyncStructureContext
 import settingdust.async_structure_placer.util.ChunkAdapter
 import settingdust.async_structure_placer.util.toChunkRange
 import java.util.concurrent.ConcurrentHashMap
@@ -17,22 +18,16 @@ import kotlin.math.abs
  * 流式放置器 - 监听区块加载并流式放置结构 pieces
  */
 object StreamingPlacer {
-    private val pendingStructures = ConcurrentHashMap<Pair<String, ChunkPos>, MutableStructureStart>()
-
-    // Track which pieces have been placed in which chunks: (dimension, structurePos) -> (pieceIndex -> Set<ChunkPos>)
-    private val placedPiecesPerChunk =
-        ConcurrentHashMap<Pair<String, ChunkPos>, ConcurrentHashMap<Int, MutableSet<ChunkPos>>>()
-
     /**
      * 当规划完成时调用
      */
     @JvmStatic
     fun onPlanningCompleted(level: ServerLevel, structureStart: MutableStructureStart) {
-        val dimension = level.dimension().location().toString()
-        val key = dimension to structureStart.chunkPos
+        val dimension = level.dimension().location()
+        val context = AsyncStructureContext.get(dimension)
 
-        pendingStructures[key] = structureStart
-        placedPiecesPerChunk.getOrPut(key) { ConcurrentHashMap() }
+        context.pendingStructures[structureStart.chunkPos] = structureStart
+        context.placedPiecesPerChunk.getOrPut(structureStart.chunkPos) { ConcurrentHashMap() }
 
         AsyncStructurePlacer.LOGGER.info(
             "Structure planning completed at {}, ready for streaming placement",
@@ -50,11 +45,11 @@ object StreamingPlacer {
      */
     @JvmStatic
     fun onPieceAdded(level: ServerLevel, structureStart: MutableStructureStart, piece: StructurePiece) {
-        val dimension = level.dimension().location().toString()
-        val key = dimension to structureStart.chunkPos
+        val dimension = level.dimension().location()
+        val context = AsyncStructureContext.get(dimension)
 
         // Initialize placement tracking for this piece
-        val placementMap = placedPiecesPerChunk.getOrPut(key) { ConcurrentHashMap() }
+        val placementMap = context.placedPiecesPerChunk.getOrPut(structureStart.chunkPos) { ConcurrentHashMap() }
         val pieceIndex = structureStart.pieces.indexOf(piece)
         if (pieceIndex >= 0) {
             placementMap.putIfAbsent(pieceIndex, ConcurrentHashMap.newKeySet())
@@ -148,9 +143,9 @@ object StreamingPlacer {
      * 只需要区块加载即可放置,不需要等待piece的所有区块都加载
      */
     private fun checkAndPlacePieces(level: ServerLevel, structureStart: MutableStructureStart, chunkPos: ChunkPos) {
-        val dimension = level.dimension().location().toString()
-        val key = dimension to structureStart.chunkPos
-        val placementMap = placedPiecesPerChunk[key] ?: return
+        val dimension = level.dimension().location()
+        val context = AsyncStructureContext.get(dimension)
+        val placementMap = context.placedPiecesPerChunk[structureStart.chunkPos] ?: return
 
         val piecesForChunk = structureStart.getPiecesForChunk(chunkPos)
 
@@ -168,8 +163,8 @@ object StreamingPlacer {
 
         // 如果所有 pieces 都已完全放置,清理
         if (structureStart.isCompleted() && allPiecesFullyPlaced(structureStart, placementMap)) {
-            pendingStructures.remove(key)
-            placedPiecesPerChunk.remove(key)
+            context.pendingStructures.remove(structureStart.chunkPos)
+            context.placedPiecesPerChunk.remove(structureStart.chunkPos)
             AsyncStructurePlacer.LOGGER.info(
                 "Structure at {} fully placed and removed from queue",
                 structureStart.chunkPos
@@ -246,7 +241,7 @@ object StreamingPlacer {
                 placedChunks.add(chunkPos)
 
                 // 更新该区块的结构 reference
-                updateChunkReferencesForChunk(level, structureStart, piece, chunkPos)
+                updateChunkReferencesForChunk(level, structureStart, chunkPos)
 
             } catch (e: Exception) {
                 AsyncStructurePlacer.LOGGER.error(
@@ -287,7 +282,6 @@ object StreamingPlacer {
     private fun updateChunkReferencesForChunk(
         level: ServerLevel,
         structureStart: MutableStructureStart,
-        piece: StructurePiece,
         chunkPos: ChunkPos
     ) {
         val chunk = level.chunkSource.getChunkNow(chunkPos.x, chunkPos.z)
@@ -317,12 +311,13 @@ object StreamingPlacer {
      * 清理指定维度的待放置结构
      */
     @JvmStatic
-    fun cleanup(dimension: String, centerChunk: ChunkPos, radius: Int) {
-        pendingStructures.keys.removeIf { (dim, pos) ->
-            dim == dimension && (
-                    abs(pos.x - centerChunk.x) > radius ||
-                            abs(pos.z - centerChunk.z) > radius
-                    )
+    fun cleanup(dimension: net.minecraft.resources.ResourceLocation, centerChunk: ChunkPos, radius: Int) {
+        val context = AsyncStructureContext.get(dimension)
+        context.pendingStructures.keys.removeIf { pos ->
+            abs(pos.x - centerChunk.x) > radius || abs(pos.z - centerChunk.z) > radius
+        }
+        context.placedPiecesPerChunk.keys.removeIf { pos ->
+            abs(pos.x - centerChunk.x) > radius || abs(pos.z - centerChunk.z) > radius
         }
     }
 }

@@ -24,7 +24,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import settingdust.async_structure_placer.mixin.StructureManagerAccessor;
-import settingdust.async_structure_placer.util.StructureTaskQueue;
+import settingdust.async_structure_placer.structure_predictor.StructureTaskQueue;
 import settingdust.async_structure_placer.v1_21.util.PlannedStructureData;
 
 @Mixin(ChunkGenerator.class)
@@ -87,7 +87,7 @@ public abstract class ChunkGeneratorMixin {
         else if (accessor instanceof WorldGenLevel) level = ((WorldGenLevel) accessor).getLevel();
 
         // Set ServerLevel in ThreadLocal for AsyncJigsawPlanner
-        settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawPlanner.setCurrentLevel(level);
+        settingdust.async_structure_placer.async_jigsaw.AsyncJigsawPlanner.setCurrentLevel(level);
         
         try {
             if (level != null) {
@@ -119,7 +119,7 @@ public abstract class ChunkGeneratorMixin {
                     sectionPos);
         } finally {
             // Clear ThreadLocal
-            settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawPlanner.setCurrentLevel(null);
+            settingdust.async_structure_placer.async_jigsaw.AsyncJigsawPlanner.setCurrentLevel(null);
         }
     }
 }

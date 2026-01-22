@@ -8,7 +8,7 @@ import kotlin.concurrent.write
 /**
  * Spatial collision detector using Octree for O(log n) collision detection
  * Optimized for Jigsaw structure placement with full 3D spatial partitioning
- * Thread-safe with fine-grained locking per octree node
+ * Thread-safe with top-level ReentrantReadWriteLock
  */
 class SpatialCollisionDetector(
     private val minX: Int,
@@ -19,12 +19,13 @@ class SpatialCollisionDetector(
     private val maxY: Int = Int.MAX_VALUE
 ) {
     private val root = OctreeNode(minX, minY, minZ, maxX, maxY, maxZ)
+    private val lock = ReentrantReadWriteLock()
     
     /**
      * Check if given bounding box intersects with any existing box
      * Applies 0.25 deflation to match vanilla behavior
      */
-    fun intersects(box: BoundingBox): Boolean {
+    fun intersects(box: BoundingBox): Boolean = lock.read {
         return root.intersects(box)
     }
     
@@ -32,7 +33,7 @@ class SpatialCollisionDetector(
      * Find the first box that intersects with the given box (for debugging)
      * Returns null if no intersection found
      */
-    fun findIntersectingBox(box: BoundingBox): BoundingBox? {
+    fun findIntersectingBox(box: BoundingBox): BoundingBox? = lock.read {
         return root.findIntersectingBox(box)
     }
     
@@ -40,8 +41,8 @@ class SpatialCollisionDetector(
      * Insert a bounding box into the spatial index
      * Returns false if insertion would cause collision
      */
-    fun insert(box: BoundingBox): Boolean {
-        if (intersects(box)) {
+    fun insert(box: BoundingBox): Boolean = lock.write {
+        if (root.intersects(box)) {
             return false
         }
         root.insert(box)
@@ -50,12 +51,11 @@ class SpatialCollisionDetector(
     
     /**
      * Atomically check for intersection with checkBox and insert insertBox if valid
-     * Synchronized to prevent race conditions between check and insert
+     * Uses Write Lock to prevent race conditions between check and insert
      * Returns true if inserted successfully, false if collision detected
      */
-    @Synchronized
-    fun checkAndInsert(checkBox: BoundingBox, insertBox: BoundingBox): Boolean {
-        if (intersects(checkBox)) {
+    fun checkAndInsert(checkBox: BoundingBox, insertBox: BoundingBox): Boolean = lock.write {
+        if (root.intersects(checkBox)) {
             return false
         }
         root.insert(insertBox)
@@ -64,10 +64,9 @@ class SpatialCollisionDetector(
     
     /**
      * Atomically check for intersection and insert if valid
-     * Synchronized to prevent race conditions between check and insert
+     * Uses Write Lock to prevent race conditions between check and insert
      * Returns true if inserted successfully, false if collision detected
      */
-    @Synchronized
     fun tryInsert(box: BoundingBox): Boolean {
         return checkAndInsert(box, box)
     }
@@ -75,19 +74,18 @@ class SpatialCollisionDetector(
     /**
      * Get total number of boxes in the index
      */
-    fun size(): Int = root.size()
+    fun size(): Int = lock.read { root.size() }
     
     /**
      * Clear all boxes from the index
      */
-    fun clear() {
+    fun clear() = lock.write {
         root.clear()
     }
 }
 
 /**
- * Octree node for 3D spatial partitioning with fine-grained locking
- * Each node has its own read-write lock for concurrent access
+ * Octree node for 3D spatial partitioning
  * Subdivides space in all three dimensions (X, Y, Z)
  */
 private class OctreeNode(
@@ -101,9 +99,6 @@ private class OctreeNode(
     val maxBoxesPerNode: Int = 8,
     private val depth: Int = 0
 ) {
-    // Fine-grained lock per node for concurrent access
-    private val lock = ReentrantReadWriteLock()
-    
     // Bounding boxes stored in this node
     private val boxes = mutableListOf<BoundingBox>()
     
@@ -114,10 +109,9 @@ private class OctreeNode(
     
     /**
      * Check if any box in this subtree intersects with given box
-     * Uses read lock for thread-safe concurrent reads
      */
-    fun intersects(box: BoundingBox): Boolean = lock.read {
-        // Quick 3D bounds rejection (outside lock)
+    fun intersects(box: BoundingBox): Boolean {
+        // Quick 3D bounds rejection
         if (box.maxX() < minX || box.minX() > maxX ||
             box.maxY() < minY || box.minY() > maxY ||
             box.maxZ() < minZ || box.minZ() > maxZ) {
@@ -131,7 +125,7 @@ private class OctreeNode(
             }
         }
         
-        // Check children if subdivided (recursive read locks)
+        // Check children if subdivided
         children?.let { childArray ->
             for (child in childArray) {
                 if (child != null && child.intersects(box)) {
@@ -145,10 +139,9 @@ private class OctreeNode(
     
     /**
      * Find the first box that intersects with the given box (for debugging)
-     * Uses read lock for thread-safe concurrent reads
      * Returns null if no intersection found
      */
-    fun findIntersectingBox(box: BoundingBox): BoundingBox? = lock.read {
+    fun findIntersectingBox(box: BoundingBox): BoundingBox? {
         // Quick 3D bounds rejection
         if (box.maxX() < minX || box.minX() > maxX ||
             box.maxY() < minY || box.minY() > maxY ||
@@ -175,62 +168,34 @@ private class OctreeNode(
     
     /**
      * Insert a box into this subtree
-     * Uses write lock for thread-safe modifications
      */
     fun insert(box: BoundingBox) {
-        // Determine target child index first (outside any lock)
-        val currentChildren = lock.read { children }
-        
-        if (currentChildren != null) {
+        // Determine target child index first
+        if (children != null) {
             val childIndex = getChildIndex(box)
             if (childIndex != -1) {
-                // Recursively insert into child (no parent lock held)
-                currentChildren[childIndex]?.insert(box)
+                // Recursively insert into child
+                children!![childIndex]?.insert(box)
                 return
             }
             // Box spans multiple children, must store at this level
-            lock.write {
-                boxes.add(box)
-            }
+            boxes.add(box)
             return
         }
         
-        // No children yet, need write lock to modify
-        lock.write {
-            // Double-check children (might have changed)
-            if (children != null) {
-                val childIndex = getChildIndex(box)
-                if (childIndex != -1) {
-                    // Another thread created children, delegate
-                    val targetChild = children!![childIndex]
-                    // Release lock and retry
-                    return@write
-                }
-                // Box spans multiple children
-                boxes.add(box)
-                return
-            }
-            
-            // Still no children, add to this node
-            boxes.add(box)
-            
-            // Subdivide if we exceeded capacity and haven't reached max depth
-            if (boxes.size > maxBoxesPerNode && depth < maxDepth && canSubdivide()) {
-                subdivide()
-            }
-        }
+        // No children yet
+        boxes.add(box)
         
-        // Retry if children were created by another thread
-        if (currentChildren == null && lock.read { children } != null) {
-            insert(box)  // Retry with new structure
+        // Subdivide if we exceeded capacity and haven't reached max depth
+        if (boxes.size > maxBoxesPerNode && depth < maxDepth && canSubdivide()) {
+            subdivide()
         }
     }
     
     /**
      * Get total number of boxes in this subtree
-     * Uses read lock for thread-safe access
      */
-    fun size(): Int = lock.read {
+    fun size(): Int {
         var count = boxes.size
         children?.forEach { child ->
             if (child != null) {
@@ -242,9 +207,8 @@ private class OctreeNode(
     
     /**
      * Clear all boxes from this subtree
-     * Uses write lock for thread-safe modifications
      */
-    fun clear() = lock.write {
+    fun clear() {
         boxes.clear()
         children = null
     }

@@ -24,9 +24,9 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import settingdust.async_structure_placer.AsyncStructurePlacer;
-import settingdust.async_structure_placer.asyncjigsaw.AsyncJigsawPlanner;
+import settingdust.async_structure_placer.async_jigsaw.AsyncJigsawPlanner;
 import settingdust.async_structure_placer.mixin.StructureManagerAccessor;
-import settingdust.async_structure_placer.util.StructureTaskQueue;
+import settingdust.async_structure_placer.structure_predictor.StructureTaskQueue;
 import settingdust.async_structure_placer.v1_20.util.PlannedStructureData;
 
 @Mixin(ChunkGenerator.class)
