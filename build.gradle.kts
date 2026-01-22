@@ -307,7 +307,7 @@ cloche {
             }
 
             dependencies {
-                modImplementation("net.fabricmc:fabric-language-kotlin:1.13.7+kotlin.2.2.21")
+                modImplementation("net.fabricmc:fabric-language-kotlin:1.13.8+")
             }
         }
     }
