@@ -4,6 +4,7 @@ import net.minecraft.core.SectionPos
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.util.RandomSource
 import net.minecraft.world.level.ChunkPos
+import net.minecraft.world.level.levelgen.WorldgenRandom
 import net.minecraft.world.level.levelgen.structure.BoundingBox
 import net.minecraft.world.level.levelgen.structure.StructurePiece
 import settingdust.async_structure_placer.AsyncStructurePlacer
@@ -78,7 +79,7 @@ object StreamingPlacer {
                         chunk
                     )
 
-                    // 3. If chunk is at FEATURES stage, place immediately
+                    // 3. If chunk is at FEATURES stage, place immediately on main thread
                     if (ChunkAdapter.isFeaturesOrAfter(chunk)) {
                         val chunkBox = BoundingBox(
                             chunkPos.minBlockX,
@@ -90,21 +91,31 @@ object StreamingPlacer {
                         )
 
                         if (piece.boundingBox.intersects(chunkBox)) {
-                            // Create thread-safe random instance per piece using world seed + position
-                            val pieceRandom = createPieceRandom(level, piece, chunkPos)
-                            piece.postProcess(
-                                level,
-                                level.structureManager(),
-                                level.chunkSource.generator,
-                                pieceRandom,
-                                chunkBox,
-                                chunkPos,
-                                piece.boundingBox.center
-                            )
+                            // Schedule placement on main thread to avoid PalettedContainer threading issues
+                            level.server.execute {
+                                try {
+                                    // Create thread-safe random instance per piece using world seed + position
+                                    val pieceRandom = createPieceRandom(level, piece, chunkPos)
+                                    piece.postProcess(
+                                        level,
+                                        level.structureManager(),
+                                        level.chunkSource.generator,
+                                        pieceRandom,
+                                        chunkBox,
+                                        chunkPos,
+                                        piece.boundingBox.center
+                                    )
 
-                            // Mark this chunk as placed for this piece
-                            if (pieceIndex >= 0) {
-                                placementMap[pieceIndex]?.add(chunkPos)
+                                    // Mark this chunk as placed for this piece
+                                    if (pieceIndex >= 0) {
+                                        placementMap[pieceIndex]?.add(chunkPos)
+                                    }
+                                } catch (e: Exception) {
+                                    AsyncStructurePlacer.LOGGER.error(
+                                        "Failed to postProcess piece at {} for chunk {}",
+                                        piece.locatorPosition, chunkPos, e
+                                    )
+                                }
                             }
                         }
                     }
@@ -189,6 +200,7 @@ object StreamingPlacer {
 
     /**
      * 为指定区块放置 piece 的一部分(使用 chunkBox 限制)
+     * IMPORTANT: Must be called from main thread or scheduled via server.execute
      */
     private fun placePieceForChunk(
         level: ServerLevel,
@@ -198,47 +210,50 @@ object StreamingPlacer {
         pieceIndex: Int,
         placedChunks: MutableSet<ChunkPos>
     ) {
-        try {
-            // 计算区块的 BoundingBox
-            val chunkBox = BoundingBox(
-                chunkPos.minBlockX,
-                level.minBuildHeight,
-                chunkPos.minBlockZ,
-                chunkPos.maxBlockX,
-                level.maxBuildHeight - 1,
-                chunkPos.maxBlockZ
-            )
+        // Schedule on main thread to avoid PalettedContainer threading issues
+        level.server.execute {
+            try {
+                // 计算区块的 BoundingBox
+                val chunkBox = BoundingBox(
+                    chunkPos.minBlockX,
+                    level.minBuildHeight,
+                    chunkPos.minBlockZ,
+                    chunkPos.maxBlockX,
+                    level.maxBuildHeight - 1,
+                    chunkPos.maxBlockZ
+                )
 
-            // 检查 piece 是否与该区块相交
-            if (!piece.boundingBox.intersects(chunkBox)) {
-                return
+                // 检查 piece 是否与该区块相交
+                if (!piece.boundingBox.intersects(chunkBox)) {
+                    return@execute
+                }
+
+                // Create thread-safe random instance per piece using world seed + position
+                val pieceRandom = createPieceRandom(level, piece, chunkPos)
+
+                // 只放置该区块范围内的部分
+                piece.postProcess(
+                    level,
+                    level.structureManager(),
+                    level.chunkSource.generator,
+                    pieceRandom,
+                    chunkBox,
+                    chunkPos,
+                    piece.boundingBox.center
+                )
+
+                // 标记该 piece 已在该区块中放置
+                placedChunks.add(chunkPos)
+
+                // 更新该区块的结构 reference
+                updateChunkReferencesForChunk(level, structureStart, piece, chunkPos)
+
+            } catch (e: Exception) {
+                AsyncStructurePlacer.LOGGER.error(
+                    "Failed to place piece {} for chunk {} of structure at {}",
+                    pieceIndex, chunkPos, structureStart.chunkPos, e
+                )
             }
-
-            // Create thread-safe random instance per piece using world seed + position
-            val pieceRandom = createPieceRandom(level, piece, chunkPos)
-
-            // 只放置该区块范围内的部分
-            piece.postProcess(
-                level,
-                level.structureManager(),
-                level.chunkSource.generator,
-                pieceRandom,
-                chunkBox,
-                chunkPos,
-                piece.boundingBox.center
-            )
-
-            // 标记该 piece 已在该区块中放置
-            placedChunks.add(chunkPos)
-
-            // 更新该区块的结构 reference
-            updateChunkReferencesForChunk(level, structureStart, piece, chunkPos)
-
-        } catch (e: Exception) {
-            AsyncStructurePlacer.LOGGER.error(
-                "Failed to place piece {} for chunk {} of structure at {}",
-                pieceIndex, chunkPos, structureStart.chunkPos, e
-            )
         }
     }
 
@@ -288,17 +303,14 @@ object StreamingPlacer {
     }
 
     /**
-     * Create a thread-safe Random instance for piece placement
-     * Uses deterministic seed based on world seed, piece position, and chunk position
+     * Create a WorldgenRandom instance for piece placement
+     * Uses Minecraft's standard decoration seed based on chunk position
+     * This matches vanilla behavior in ChunkGenerator.applyBiomeDecoration
      */
     private fun createPieceRandom(level: ServerLevel, piece: StructurePiece, chunkPos: ChunkPos): RandomSource {
-        val seed = level.seed
-        val pos = piece.boundingBox.center
-        // Combine world seed with piece position and chunk for deterministic but unique random
-        val pieceSeed = seed xor
-                (pos.x.toLong() shl 32 or pos.z.toLong()) xor
-                (chunkPos.x.toLong() shl 16 or chunkPos.z.toLong())
-        return RandomSource.create(pieceSeed)
+        val worldgenRandom = WorldgenRandom(level.random)
+        worldgenRandom.setLargeFeatureSeed(level.seed, chunkPos.x, chunkPos.z)
+        return worldgenRandom
     }
 
     /**
