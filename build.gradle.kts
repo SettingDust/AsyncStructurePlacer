@@ -32,7 +32,7 @@ plugins {
     java
     idea
 
-    kotlin("jvm") version "2.2.0"
+    kotlin("jvm") version "2.3.0"
     kotlin("plugin.serialization") version "2.2.0"
 
     id("com.palantir.git-version") version "4.2.0"
