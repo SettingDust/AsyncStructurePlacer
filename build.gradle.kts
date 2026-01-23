@@ -69,6 +69,18 @@ repositories {
         }
     }
 
+    maven("https://maven.fzzyhmstrs.me/") {
+        content {
+            includeGroup("me.fzzyhmstrs")
+        }
+    }
+
+    maven("https://thedarkcolour.github.io/KotlinForForge/") {
+        content {
+            includeGroup("thedarkcolour")
+        }
+    }
+
     mavenCentral()
 
     cloche {
@@ -184,6 +196,8 @@ cloche {
 
             dependencies {
                 fabricApi("0.92.6")
+
+                modImplementation(catalog.fzzy.config.mc1201.fabric)
             }
 
             tasks.named<GenerateFabricModJson>(generateModsManifestTaskName) {
@@ -208,6 +222,8 @@ cloche {
 
             dependencies {
                 fabricApi("0.116.6")
+
+                modImplementation(catalog.fzzy.config.mc121.fabric)
             }
 
             tasks.named<GenerateFabricModJson>(generateModsManifestTaskName) {
@@ -354,6 +370,8 @@ cloche {
                 implementation(catalog.mixinextras.forge)
 
                 modImplementation(catalog.klf.mc120.forge)
+
+                modImplementation(catalog.fzzy.config.mc1201.forge)
             }
 
             tasks {
@@ -446,6 +464,8 @@ cloche {
 
             dependencies {
                 modImplementation(catalog.klf.mc121.neoforge)
+
+                modImplementation(catalog.fzzy.config.mc121.neoforge)
             }
 
             tasks {

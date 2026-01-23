@@ -1,7 +1,6 @@
 package settingdust.async_structure_placer.structure_predictor
 
 import kotlinx.coroutines.flow.asFlow
-import net.minecraft.core.BlockPos
 import net.minecraft.core.Holder
 import net.minecraft.core.RegistryAccess
 import net.minecraft.world.level.ChunkPos
@@ -15,11 +14,14 @@ import net.minecraft.world.level.levelgen.structure.Structure
 import net.minecraft.world.level.levelgen.structure.StructureSet.StructureSelectionEntry
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
 import settingdust.async_structure_placer.AsyncStructurePlacer
+import settingdust.async_structure_placer.AsyncStructurePlacerConfig
 import settingdust.async_structure_placer.util.StructurePlacementStrategyRegistry
 import settingdust.async_structure_placer.util.concurrent
 import settingdust.async_structure_placer.util.flatMap
 import settingdust.async_structure_placer.util.toList
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
+import kotlin.math.max
 
 object StructurePredictor {
     private val warnedPlacements = ConcurrentHashMap.newKeySet<Class<*>>()
@@ -41,9 +43,12 @@ object StructurePredictor {
         maxChunkZ: Int,
         registryAccess: RegistryAccess,
         structureTemplateManager: StructureTemplateManager,
-        heightAccessor: LevelHeightAccessor
+        heightAccessor: LevelHeightAccessor,
+        centerChunk: ChunkPos? = null
     ): List<StructureInfo> {
         val possibleSets = state.possibleStructureSets()
+        val config = AsyncStructurePlacerConfig.instance
+        val defaultRange = config.defaultPredicationRange.get()
 
         return possibleSets.asFlow().concurrent().flatMap { holder ->
             val result = mutableListOf<StructureInfo>()
@@ -51,7 +56,20 @@ object StructurePredictor {
             val placement = set.placement()
             val entries = set.structures()
 
+            // Calculate max range for this structure set
+            val setRange = entries.maxOfOrNull { entry ->
+                entry.structure().unwrapKey().map { key -> config.predicationRange[key.location()] ?: defaultRange }
+                    .orElse(defaultRange)
+            } ?: defaultRange
+
             fun processChunk(pos: ChunkPos) {
+                // Filter by distance if center is provided and specific range is set
+                if (centerChunk != null) {
+                    val dist =
+                        max(abs(pos.x - centerChunk.x), abs(pos.z - centerChunk.z))
+                    if (dist > setRange) return
+                }
+
                 if (pos.x in minChunkX..maxChunkX && pos.z in minChunkZ..maxChunkZ) {
                     if (placement.isStructureChunk(state, pos.x, pos.z)) {
                         val stubResult = selectWeightedStructure(
@@ -90,7 +108,10 @@ object StructurePredictor {
                 // This is slow, so we should warn about it (maybe once per placement type)
                 val type = placement::class.java
                 if (warnedPlacements.add(type)) {
-                    AsyncStructurePlacer.LOGGER.warn("No optimization strategy found for structure placement type: {}. Using slow fallback.", type.name)
+                    AsyncStructurePlacer.LOGGER.warn(
+                        "No optimization strategy found for structure placement type: {}. Using slow fallback.",
+                        type.name
+                    )
                 }
                 for (x in minChunkX..maxChunkX) {
                     for (z in minChunkZ..maxChunkZ) {
@@ -190,6 +211,4 @@ object StructurePredictor {
         ) { structure.biomes().contains(it) }
         return structure.findValidGenerationPoint(context).orElse(null)
     }
-
-    private fun ChunkPos.middleBlockPosition(y: Int) = BlockPos(middleBlockX, y, middleBlockZ)
 }

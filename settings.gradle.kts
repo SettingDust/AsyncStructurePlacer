@@ -80,7 +80,7 @@ data class McVersionConfig(
 
 class MultiVersionDepBuilder(val id: String, val group: String) {
     var artifact: String = id
-    var versionFormat: (String, String) -> String = { _, v -> v }
+    var versionFormat: (mcVersion: String, version: String) -> String = { _, v -> v }
 
     private val configs = mutableListOf<McVersionConfig>()
 
@@ -108,7 +108,7 @@ fun VersionCatalogBuilder.dependency(id: String, group: String, block: MultiVers
 
     dep.configs.forEach { config ->
         val version = dep.versionFormat(config.mcVersion, config.modVersion)
-        val mcVersionName = "mc${config.mcVersion.replace("_", "")}"
+        val mcVersionName = "mc${config.mcVersion.replace(".", "")}"
 
         config.loaders.forEach { (loaderName, variant) ->
             val finalArtifact = variant.artifactFormatter.format(dep.artifact, loaderName, config.mcVersion)
@@ -153,18 +153,34 @@ dependencyResolutionManagement.versionCatalogs.create("catalog") {
         artifact = "KotlinLangForge"
         versionFormat = { _, ver -> "2.10.6-k2.2.21-$ver" }
 
-        version("1_20") {
+        version("1.20") {
             modVersion = "2.0"
             loader("forge") { version(VersionFormatter.plusLoader) }
         }
 
-        version("1_21") {
+        version("1.21") {
             modVersion = "3.1"
             loader("neoforge") { version(VersionFormatter.plusLoader) }
         }
     }
 
     library("kotlinx-coroutines-core", "org.jetbrains.kotlinx", "kotlinx-coroutines-core").version("1.10.2")
+
+    dependency("fzzy_config", "me.fzzyhmstrs") {
+        versionFormat = { mcVersion, version -> "$version+$mcVersion" }
+
+        version("1.20.1") {
+            modVersion = "0.7.5"
+            loader("forge") { version(VersionFormatter.plusLoader) }
+            loader("fabric")
+        }
+
+        version("1.21") {
+            modVersion = "0.7.5"
+            loader("neoforge") { version(VersionFormatter.plusLoader) }
+            loader("fabric")
+        }
+    }
 }
 
 plugins {

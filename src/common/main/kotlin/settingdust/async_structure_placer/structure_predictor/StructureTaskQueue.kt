@@ -9,7 +9,6 @@ import net.minecraft.nbt.Tag
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.level.ChunkPos
-import net.minecraft.world.level.chunk.ChunkAccess
 import net.minecraft.world.level.chunk.ChunkGenerator
 import net.minecraft.world.level.chunk.ChunkGeneratorStructureState
 import net.minecraft.world.level.levelgen.RandomState
@@ -18,7 +17,7 @@ import net.minecraft.world.level.levelgen.structure.StructureStart
 import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
 import settingdust.async_structure_placer.AsyncStructurePlacer
-import settingdust.async_structure_placer.async_jigsaw.AsyncJigsawPlanner
+import settingdust.async_structure_placer.AsyncStructurePlacerConfig
 import settingdust.async_structure_placer.util.AsyncStructureContext
 import settingdust.async_structure_placer.util.ChunkAdapter
 import settingdust.async_structure_placer.util.MinecraftAdapter
@@ -50,18 +49,21 @@ object StructureTaskQueue {
         val context = AsyncStructureContext.get(dimension)
         val lastPositions = context.playerLastPositions
 
+        val allPlayerPositions = players.map { it.chunkPosition() }
+
         for (player in players) {
             val currentPos = player.chunkPosition()
             val lastPos = lastPositions[player.uuid]
 
             if (lastPos == null || abs(currentPos.x - lastPos.x) > 4 || abs(currentPos.z - lastPos.z) > 4) {
                 lastPositions[player.uuid] = currentPos
-                            
-                AsyncStructurePlacer.LOGGER.debug("Player {} moved to {}, triggering prediction in radius 12 around {}", player.name.string, currentPos, currentPos)
-                            
-                // Predict radius set to 12 chunks
-                val radius = 12
-                cleanup(dimension, listOf(currentPos), 32)
+
+                // Predict radius set from config
+                val radius = AsyncStructurePlacerConfig.instance.defaultPredicationRange.get()
+
+                AsyncStructurePlacer.LOGGER.debug("Player {} moved to {}, triggering prediction in radius {} around {}", player.name.string, currentPos, radius, currentPos)
+
+                cleanup(dimension, allPlayerPositions, 32)
                 queuePrediction(
                     level,
                     generator,
@@ -73,20 +75,15 @@ object StructureTaskQueue {
                     currentPos.x + radius,
                     currentPos.z + radius,
                     registryAccess,
-                    structureTemplateManager,
-                    null
+                    structureTemplateManager
                 )
             }
         }
 
         // Every 300 ticks cleanup distant tasks
         if (level.server.tickCount % 300 == 0) {
-            // Collect all player positions
-            val playerPositions = players.map { it.chunkPosition() }
             // Cleanup tasks that are far from ALL players (union logic)
-            cleanup(dimension, playerPositions, 32)
-            // Use the new overloaded method in AsyncJigsawPlanner
-            AsyncJigsawPlanner.cleanup(dimension, playerPositions, 32)
+            cleanup(dimension, allPlayerPositions, 32)
         }
     }
 
@@ -103,7 +100,7 @@ object StructureTaskQueue {
         maxChunkZ: Int,
         registryAccess: RegistryAccess,
         structureTemplateManager: StructureTemplateManager,
-        chunk: ChunkAccess?
+        centerChunk: ChunkPos? = null
     ) {
         val dimension = level.dimension().location()
         scope.launch {
@@ -118,7 +115,8 @@ object StructureTaskQueue {
                 maxChunkZ,
                 registryAccess,
                 structureTemplateManager,
-                level
+                level,
+                centerChunk
             )
             
             if (predictions.isNotEmpty()) {
@@ -135,9 +133,9 @@ object StructureTaskQueue {
                 launch {
                     val start = deferred.await()
                     if (start.isValid) {
-                        ChunkAdapter.Companion.touchStructureStarts(level, info.pos)
+                        ChunkAdapter.touchStructureStarts(level, info.pos)
                         level.server.execute {
-                            val chunk = ChunkAdapter.Companion.getStructureStartsChunk(level, info.pos)
+                            val chunk = ChunkAdapter.getStructureStartsChunk(level, info.pos)
                             if (chunk != null) {
                                 chunk.setStartForStructure(structure, start)
                                 chunk.isUnsaved = true
