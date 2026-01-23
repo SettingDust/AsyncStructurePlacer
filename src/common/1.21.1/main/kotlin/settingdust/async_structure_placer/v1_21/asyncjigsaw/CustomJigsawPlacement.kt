@@ -1,6 +1,5 @@
 package settingdust.async_structure_placer.v1_21.asyncjigsaw
 
-import com.google.common.collect.Lists
 import com.mojang.logging.LogUtils
 import kotlinx.coroutines.*
 import net.minecraft.core.BlockPos
@@ -12,21 +11,22 @@ import net.minecraft.resources.ResourceKey
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.util.RandomSource
 import net.minecraft.world.level.LevelHeightAccessor
-import net.minecraft.world.level.block.JigsawBlock
 import net.minecraft.world.level.block.Rotation
 import net.minecraft.world.level.chunk.ChunkGenerator
 import net.minecraft.world.level.levelgen.Heightmap
-import net.minecraft.world.level.levelgen.LegacyRandomSource
 import net.minecraft.world.level.levelgen.RandomState
-import net.minecraft.world.level.levelgen.WorldgenRandom
 import net.minecraft.world.level.levelgen.structure.BoundingBox
 import net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece
 import net.minecraft.world.level.levelgen.structure.Structure
-import net.minecraft.world.level.levelgen.structure.pools.*
+import net.minecraft.world.level.levelgen.structure.pools.DimensionPadding
+import net.minecraft.world.level.levelgen.structure.pools.EmptyPoolElement
+import net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement
+import net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool
 import net.minecraft.world.level.levelgen.structure.pools.alias.PoolAliasLookup
 import net.minecraft.world.level.levelgen.structure.templatesystem.LiquidSettings
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
+import settingdust.async_structure_placer.async_jigsaw.AbstractPlacementWorker
 import settingdust.async_structure_placer.util.SpatialCollisionDetector
 import settingdust.async_structure_placer.util.TieredTaskScheduler
 import java.util.*
@@ -299,250 +299,39 @@ object CustomJigsawPlacement {
      * Decoupled from scheduling logic
      */
     private class PlacementWorker(
-        private val pools: Registry<StructureTemplatePool>,
-        private val maxDepth: Int,
-        private val chunkGenerator: ChunkGenerator,
-        private val structureTemplateManager: StructureTemplateManager,
-        private val level: LevelHeightAccessor,
-        private val randomState: RandomState,
+        pools: Registry<StructureTemplatePool>,
+        maxDepth: Int,
+        chunkGenerator: ChunkGenerator,
+        structureTemplateManager: StructureTemplateManager,
+        level: LevelHeightAccessor,
+        randomState: RandomState,
         private val poolAliasLookup: PoolAliasLookup,
         private val liquidSettings: LiquidSettings,
-        private val onPieceGenerated: (PoolElementStructurePiece) -> Unit,
-        private val seed: Long,
-        private val useExpansionHack: Boolean,
-        private val collisionDetector: SpatialCollisionDetector
+        onPieceGenerated: (PoolElementStructurePiece) -> Unit,
+        seed: Long,
+        useExpansionHack: Boolean,
+        collisionDetector: SpatialCollisionDetector
+    ) : AbstractPlacementWorker(
+        pools, maxDepth, chunkGenerator, structureTemplateManager, level,
+        randomState, onPieceGenerated, seed, useExpansionHack, collisionDetector
     ) {
-
-        /**
-         * Collect potential placement tasks from a piece
-         */
-        fun collectTasksFromPiece(
-            piece: PoolElementStructurePiece,
-            depth: Int
-        ): List<PlacementTask> {
-            val element = piece.element
-            val piecePos = piece.position
-            val rotation = piece.rotation
-            val projection = element.projection
-            val rigid = projection == StructureTemplatePool.Projection.RIGID
-            val boundingBox = piece.boundingBox
-            val minY = boundingBox.minY()
-
-            // Deterministic random for shuffling jigsaws
-            val branchRandom = WorldgenRandom(LegacyRandomSource(seed))
-            branchRandom.setLargeFeatureSeed(seed, piecePos.x, piecePos.z)
-            
-            val jigsaws = element.getShuffledJigsawBlocks(structureTemplateManager, piecePos, rotation, branchRandom)
-            
-            return jigsaws.map { jigsaw ->
-                PlacementTask(
-                    jigsaw,
-                    piece,
-                    rigid,
-                    minY,
-                    depth
-                )
-            }
+        override fun readPoolKey(jigsaw: StructureTemplate.StructureBlockInfo): ResourceKey<StructureTemplatePool> {
+            val nbt = jigsaw.nbt() ?: throw IllegalStateException("$jigsaw nbt was null")
+            val poolKey = Pools.parseKey(nbt.getString("pool"))
+            return poolAliasLookup.lookup(poolKey)
         }
 
-        /**
-         * Process a single jigsaw task
-         * Returns list of new tasks generated by the placed piece
-         */
-        fun processTask(task: PlacementTask): List<PlacementTask> {
-            val jigsaw = task.jigsaw
-            val parentPiece = task.parentPiece
-            val depth = task.depth
-            val parentRigid = task.parentRigid
-            val parentMinY = task.parentMinY
-
-            // Fork random for this branch using jigsaw position
-            val jigsawPos = jigsaw.pos()
-            val branchRandom = WorldgenRandom(LegacyRandomSource(seed))
-            branchRandom.setLargeFeatureSeed(seed, jigsawPos.x, jigsawPos.z)
-
-            val direction = JigsawBlock.getFrontFacing(jigsaw.state())
-            val targetPos = jigsawPos.relative(direction)
-            val yOffset = jigsawPos.y - parentMinY
-            var groundLevel = -1
-
-            val poolKey = readPoolKey(jigsaw, poolAliasLookup)
-            val poolHolder = pools.getHolder(poolKey)
-            
-            if (poolHolder.isEmpty) {
-                LOGGER.warn("Empty or non-existent pool: {}", poolKey.location())
-                return emptyList()
-            }
-
-            val pool = poolHolder.get()
-            if (pool.value().size() == 0 && !pool.`is`(Pools.EMPTY)) {
-                LOGGER.warn("Empty or non-existent pool: {}", poolKey.location())
-                return emptyList()
-            }
-
-            val fallback = pool.value().fallback
-            if (fallback.value().size() == 0 && !fallback.`is`(Pools.EMPTY)) {
-                LOGGER.warn("Empty or non-existent fallback pool: {}", fallback.unwrapKey().map { it.location().toString() }.orElse("<unregistered>"))
-                return emptyList()
-            }
-
-            val templates = Lists.newArrayList<StructurePoolElement>()
-            if (depth < maxDepth) {
-                templates.addAll(pool.value().getShuffledTemplates(branchRandom))
-            }
-            templates.addAll(fallback.value().getShuffledTemplates(branchRandom))
-            
-            if (templates.isEmpty()) {
-                return emptyList()
-            }
-
-            for (template in templates) {
-                if (template == EmptyPoolElement.INSTANCE) {
-                    break
-                }
-
-                for (templateRotation in Rotation.getShuffled(branchRandom)) {
-                    val templateJigsaws = template.getShuffledJigsawBlocks(
-                        structureTemplateManager, BlockPos.ZERO, templateRotation, branchRandom
-                    )
-                    val templateBox = template.getBoundingBox(structureTemplateManager, BlockPos.ZERO, templateRotation)
-
-                    val expansion = if (useExpansionHack && templateBox.ySpan <= 16) {
-                        calculateExpansion(
-                            templateJigsaws,
-                            templateBox,
-                            poolAliasLookup,
-                            pools,
-                            structureTemplateManager
-                        )
-                    } else {
-                        0
-                    }
-
-                    for (templateJigsaw in templateJigsaws) {
-                        if (JigsawBlock.canAttach(jigsaw, templateJigsaw)) {
-                            val templateJigsawPos = templateJigsaw.pos()
-                            val newPiecePos = targetPos.subtract(templateJigsawPos)
-                            val newBox = template.getBoundingBox(structureTemplateManager, newPiecePos, templateRotation)
-                            val newMinY = newBox.minY()
-                            val templateProjection = template.projection
-                            val templateRigid = templateProjection == StructureTemplatePool.Projection.RIGID
-                            val templateJigsawY = templateJigsawPos.y
-                            val verticalOffset = yOffset - templateJigsawY + JigsawBlock.getFrontFacing(jigsaw.state()).stepY
-
-                            val finalY: Int = if (parentRigid && templateRigid) {
-                                parentMinY + verticalOffset
-                            } else {
-                                if (groundLevel == -1) {
-                                    groundLevel = chunkGenerator.getFirstFreeHeight(
-                                        jigsawPos.x, jigsawPos.z,
-                                        Heightmap.Types.WORLD_SURFACE_WG, level, randomState
-                                    )
-                                }
-                                groundLevel - templateJigsawY
-                            }
-
-                            val yMove = finalY - newMinY
-                            val movedBox = newBox.moved(0, yMove, 0)
-                            val movedPos = newPiecePos.offset(0, yMove, 0)
-
-                            // Create collision box for expansion hack
-                            val collisionBox = if (expansion > 0) {
-                                val expandedHeight = Math.max(expansion + 1, movedBox.maxY() - movedBox.minY())
-                                BoundingBox(
-                                    movedBox.minX(), movedBox.minY(), movedBox.minZ(),
-                                    movedBox.maxX(), movedBox.minY() + expandedHeight, movedBox.maxZ()
-                                )
-                            } else {
-                                movedBox
-                            }
-
-                            // ATOMIC CHECK AND INSERT
-                            // Use checkAndInsert to check collision with expanded box but only insert the actual structure box
-                            // This matches the behavior of the sequential implementation and avoids blocking valid placements
-                            if (collisionDetector.checkAndInsert(collisionBox, movedBox)) {
-                                // Insert actual box is already done by checkAndInsert
-
-
-                                val pieceGroundDelta = parentPiece.groundLevelDelta
-                                val newGroundDelta = if (templateRigid) {
-                                    pieceGroundDelta - verticalOffset
-                                } else {
-                                    template.groundLevelDelta
-                                }
-
-                                val newPiece = PoolElementStructurePiece(
-                                    structureTemplateManager, template, movedPos,
-                                    newGroundDelta, templateRotation, movedBox, liquidSettings
-                                )
-
-                                val junctionY: Int = if (parentRigid) {
-                                    parentMinY + yOffset
-                                } else if (templateRigid) {
-                                    finalY + templateJigsawY
-                                } else {
-                                    if (groundLevel == -1) {
-                                        groundLevel = chunkGenerator.getFirstFreeHeight(
-                                            jigsawPos.x, jigsawPos.z,
-                                            Heightmap.Types.WORLD_SURFACE_WG, level, randomState
-                                        )
-                                    }
-                                    groundLevel + verticalOffset / 2
-                                }
-
-                                parentPiece.addJunction(
-                                    JigsawJunction(
-                                        targetPos.x, junctionY - yOffset + pieceGroundDelta,
-                                        targetPos.z, verticalOffset, templateProjection
-                                    )
-                                )
-                                newPiece.addJunction(
-                                    JigsawJunction(
-                                        jigsawPos.x, junctionY - templateJigsawY + newGroundDelta,
-                                        jigsawPos.z, -verticalOffset, parentPiece.element.projection
-                                    )
-                                )
-
-                                onPieceGenerated(newPiece)
-                                
-                                // Collect new tasks from this piece for next layer
-                                if (depth + 1 < maxDepth) {
-                                    return collectTasksFromPiece(newPiece, depth + 1)
-                                }
-                                return emptyList()
-                            }
-                        }
-                    }
-                }
-            }
-            
-            return emptyList()
-        }
-
-        private fun calculateExpansion(
-            jigsaws: List<StructureTemplate.StructureBlockInfo>,
-            boundingBox: BoundingBox,
-            poolAliasLookup: PoolAliasLookup,
-            pools: Registry<StructureTemplatePool>,
-            structureTemplateManager: StructureTemplateManager
-        ): Int {
-            return jigsaws.stream()
-                .mapToInt { jigsaw ->
-                    if (!boundingBox.isInside(jigsaw.pos().relative(JigsawBlock.getFrontFacing(jigsaw.state())))) {
-                        0
-                    } else {
-                        val poolKey = readPoolKey(jigsaw, poolAliasLookup)
-                        val pool = pools.getHolder(poolKey)
-                        val fallback = pool.map { it.value().fallback }
-
-                        val poolSize = pool.map { it.value().getMaxSize(structureTemplateManager) }.orElse(0)
-                        val fallbackSize = fallback.map { it.value().getMaxSize(structureTemplateManager) }.orElse(0)
-
-                        poolSize.coerceAtLeast(fallbackSize)
-                    }
-                }
-                .max()
-                .orElse(0)
+        override fun createPiece(
+            template: StructurePoolElement,
+            pos: BlockPos,
+            groundLevelDelta: Int,
+            rotation: Rotation,
+            box: BoundingBox
+        ): PoolElementStructurePiece {
+            return PoolElementStructurePiece(
+                structureTemplateManager, template, pos,
+                groundLevelDelta, rotation, box, liquidSettings
+            )
         }
     }
 
