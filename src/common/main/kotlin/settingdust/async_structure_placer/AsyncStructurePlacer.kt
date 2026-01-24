@@ -9,5 +9,9 @@ object AsyncStructurePlacer {
     @JvmField
     val LOGGER = LogManager.getLogger()
 
+    init {
+        AsyncStructurePlacerConfig.instance
+    }
+
     fun id(path: String) = MinecraftAdapter.id(ID, path)
 }

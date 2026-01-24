@@ -181,6 +181,18 @@ dependencyResolutionManagement.versionCatalogs.create("catalog") {
             loader("fabric")
         }
     }
+
+    dependency("modmenu", "com.terraformersmc") {
+        version("1.20") {
+            modVersion = "7.2.2"
+            loader("fabric")
+        }
+
+        version("1.21") {
+            modVersion = "11.0.3"
+            loader("fabric")
+        }
+    }
 }
 
 plugins {

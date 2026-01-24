@@ -27,6 +27,7 @@ import net.minecraft.world.level.levelgen.structure.templatesystem.LiquidSetting
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
 import settingdust.async_structure_placer.async_jigsaw.AbstractPlacementWorker
+import settingdust.async_structure_placer.async_jigsaw.PlacementTask
 import settingdust.async_structure_placer.util.SpatialCollisionDetector
 import settingdust.async_structure_placer.util.TieredTaskScheduler
 import java.util.*
@@ -334,21 +335,4 @@ object CustomJigsawPlacement {
             )
         }
     }
-
-    private fun readPoolKey(
-        blockInfo: StructureTemplate.StructureBlockInfo,
-        aliasLookup: PoolAliasLookup
-    ): ResourceKey<StructureTemplatePool> {
-        val nbt = blockInfo.nbt() ?: throw IllegalStateException("$blockInfo nbt was null")
-        val poolKey = Pools.parseKey(nbt.getString("pool"))
-        return aliasLookup.lookup(poolKey)
-    }
-
-    private data class PlacementTask(
-        val jigsaw: StructureTemplate.StructureBlockInfo,
-        val parentPiece: PoolElementStructurePiece,
-        val parentRigid: Boolean,
-        val parentMinY: Int,
-        val depth: Int
-    )
 }

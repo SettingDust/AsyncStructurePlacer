@@ -18,18 +18,20 @@ internal class AsyncStructurePlacerConfig :
         var instance = ConfigApi.registerAndLoadConfig(::AsyncStructurePlacerConfig)
     }
 
-    val predicationGroup = ConfigGroup("predication")
+    var predicationGroup = ConfigGroup("predication")
+
     @Comment("""
         Define the default predication range for structures
     """)
-    val defaultPredicationRange =
-        ValidatedInt(16, 1, 128, ValidatedNumber.WidgetType.SLIDER)
-            .withIncrement(1)
+    var defaultPredicationRange =
+        ValidatedInt(16, 128, 1, ValidatedNumber.WidgetType.SLIDER).withIncrement(1)
+
     @Comment("""
         Define the predication range for specific structures
         This overrides the default predication range
     """)
-    val predicationRange = ValidatedIdentifierMap.Builder<Int>()
+    @ConfigGroup.Pop
+    var predicationRange = ValidatedIdentifierMap.Builder<Int>()
         .keyHandler(ValidatedIdentifier.ofRegistryKey(Registries.STRUCTURE))
         .valueHandler(defaultPredicationRange)
         .build()

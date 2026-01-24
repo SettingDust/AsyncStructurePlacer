@@ -81,6 +81,12 @@ repositories {
         }
     }
 
+    maven("https://maven.terraformersmc.com/") {
+        content {
+            includeGroup("com.terraformersmc")
+        }
+    }
+
     mavenCentral()
 
     cloche {
@@ -141,6 +147,8 @@ cloche {
         issues = "$source/issues"
         author("SettingDust")
 
+        custom("fzzy_config", setOf(id))
+
         dependency {
             modId = "minecraft"
             type = CommonMetadata.Dependency.Type.Required
@@ -198,10 +206,8 @@ cloche {
                 fabricApi("0.92.6")
 
                 modImplementation(catalog.fzzy.config.mc1201.fabric)
-            }
 
-            tasks.named<GenerateFabricModJson>(generateModsManifestTaskName) {
-                modId = "${id}_1_20"
+                modRuntimeOnly(catalog.modmenu.mc120)
             }
         }
 
@@ -224,10 +230,8 @@ cloche {
                 fabricApi("0.116.6")
 
                 modImplementation(catalog.fzzy.config.mc121.fabric)
-            }
 
-            tasks.named<GenerateFabricModJson>(generateModsManifestTaskName) {
-                modId = "${id}_1_21"
+                modRuntimeOnly(catalog.modmenu.mc121)
             }
         }
 
@@ -260,7 +264,7 @@ cloche {
             tasks {
                 val generateModJson =
                     register<GenerateFabricModJson>(lowerCamelCaseGradleName(featureName, "generateModJson")) {
-                        modId = id
+                        modId = "${id}_container"
                         metadata = objects.newInstance(FabricMetadata::class.java, fabric1201).apply {
                             license.value(cloche.metadata.license)
                             dependencies.value(cloche.metadata.dependencies)
