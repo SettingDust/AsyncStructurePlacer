@@ -11,11 +11,6 @@ interface ChunkAdapter {
     companion object : ChunkAdapter by ServiceLoaderUtil.findService()
 
     /**
-     * Touch structure starts phase for a chunk, ensuring it's loaded to that phase
-     */
-    fun touchStructureStarts(level: ServerLevel, pos: ChunkPos)
-
-    /**
      * Get empty chunk at the given position
      */
     fun getEmptyChunk(level: ServerLevel, pos: ChunkPos): ChunkAccess?
@@ -23,7 +18,7 @@ interface ChunkAdapter {
     /**
      * Get chunk at STRUCTURE_STARTS phase
      */
-    fun getStructureStartsChunk(level: ServerLevel, pos: ChunkPos): ChunkAccess?
+    fun getStructureStartsChunk(level: ServerLevel, pos: ChunkPos, required: Boolean = true): ChunkAccess?
 
     /**
      * Check if chunk status is at or after STRUCTURE_STARTS

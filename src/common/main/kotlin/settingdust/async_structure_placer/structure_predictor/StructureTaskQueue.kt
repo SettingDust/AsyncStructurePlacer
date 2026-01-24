@@ -20,11 +20,12 @@ import settingdust.async_structure_placer.AsyncStructurePlacer
 import settingdust.async_structure_placer.AsyncStructurePlacerConfig
 import settingdust.async_structure_placer.util.AsyncStructureContext
 import settingdust.async_structure_placer.util.ChunkAdapter
-import settingdust.async_structure_placer.util.MinecraftAdapter
+import kotlin.jvm.optionals.getOrNull
 import kotlin.math.abs
+import kotlin.system.measureTimeMillis
 
 object StructureTaskQueue {
-    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob() + CoroutineName("StructureTaskQueue"))
 
     @JvmStatic
     fun registerDirtyCallback(dimension: ResourceLocation, callback: () -> Unit) {
@@ -61,7 +62,13 @@ object StructureTaskQueue {
                 // Predict radius set from config
                 val radius = AsyncStructurePlacerConfig.instance.defaultPredicationRange.get()
 
-                AsyncStructurePlacer.LOGGER.debug("Player {} moved to {}, triggering prediction in radius {} around {}", player.name.string, currentPos, radius, currentPos)
+                AsyncStructurePlacer.LOGGER.debug(
+                    "Player {} moved to {}, triggering prediction in radius {} around {}",
+                    player.name.string,
+                    currentPos,
+                    radius,
+                    currentPos
+                )
 
                 cleanup(dimension, allPlayerPositions, 32)
                 queuePrediction(
@@ -118,22 +125,41 @@ object StructureTaskQueue {
                 level,
                 centerChunk
             )
-            
+
             if (predictions.isNotEmpty()) {
-                AsyncStructurePlacer.LOGGER.info("Predicted {} structures in range [{}, {}] to [{}, {}] in {}", predictions.size, minChunkX, minChunkZ, maxChunkX, maxChunkZ, dimension)
+                AsyncStructurePlacer.LOGGER.info(
+                    "Predicted {} structures in range [{}, {}] to [{}, {}] in {}",
+                    predictions.size,
+                    minChunkX,
+                    minChunkZ,
+                    maxChunkX,
+                    maxChunkZ,
+                    dimension
+                )
             }
 
             for (info in predictions) {
                 val structure = info.holder.value()
                 val deferred = getOrStart(dimension, structure, info.pos) {
-                    val piecesBuilder = info.stub.piecesBuilder
-                    StructureStart(structure, info.pos, 0, piecesBuilder.build())
+                    var start: StructureStart = StructureStart.INVALID_START
+                    val time = measureTimeMillis {
+                        val piecesBuilder = info.stub.piecesBuilder
+                        start = StructureStart(structure, info.pos, 0, piecesBuilder.build())
+                    }
+
+                    AsyncStructurePlacer.LOGGER.info(
+                        "Generated {} in {}ms at {}",
+                        info.holder.unwrapKey().getOrNull()?.location() ?: structure,
+                        time,
+                        start.boundingBox.center
+                    )
+
+                    return@getOrStart start
                 }
 
                 launch {
                     val start = deferred.await()
                     if (start.isValid) {
-                        ChunkAdapter.touchStructureStarts(level, info.pos)
                         level.server.execute {
                             val chunk = ChunkAdapter.getStructureStartsChunk(level, info.pos)
                             if (chunk != null) {
@@ -267,14 +293,13 @@ object StructureTaskQueue {
                         context.registryAccess(),
                         generator,
                         generator.biomeSource,
-                        MinecraftAdapter.Companion.getRandomState(level),
+                        level.chunkSource.randomState(),
                         structureTemplateManager,
                         seed,
                         pos,
                         0,
-                        ChunkAdapter.Companion.getEmptyChunk(level, pos)!!,
-                        { structure.biomes().contains(it) }
-                    )
+                        ChunkAdapter.getEmptyChunk(level, pos)!!
+                    ) { structure.biomes().contains(it) }
                 }
             }
         }

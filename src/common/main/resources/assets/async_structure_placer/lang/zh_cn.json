@@ -1,0 +1,8 @@
+{
+  "async_structure_placer.general.predicationGroup": "结构预测设置",
+  "async_structure_placer.general.predicationGroup.desc": "异步结构预测系统的配置。",
+  "async_structure_placer.general.defaultPredicationRange": "默认预测范围",
+  "async_structure_placer.general.defaultPredicationRange.desc": "玩家周围预测和生成结构的默认半径（以区块为单位）。",
+  "async_structure_placer.general.predicationRange": "特定结构预测范围",
+  "async_structure_placer.general.predicationRange.desc": "覆盖特定结构的预测范围。键为结构ID，值为半径（以区块为单位）。"
+}

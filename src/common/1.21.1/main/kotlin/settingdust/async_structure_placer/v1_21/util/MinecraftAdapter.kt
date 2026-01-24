@@ -9,6 +9,6 @@ class MinecraftAdapter : MinecraftAdapter {
     override fun id(namespace: String, path: String) = ResourceLocation.fromNamespaceAndPath(namespace, path)
 
     override fun getRandomState(level: ServerLevel): RandomState {
-        return level.chunkSource.generatorState.randomState()
+        return level.chunkSource.randomState()
     }
 }

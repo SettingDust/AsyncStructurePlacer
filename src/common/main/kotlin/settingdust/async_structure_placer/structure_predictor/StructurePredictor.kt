@@ -3,6 +3,7 @@ package settingdust.async_structure_placer.structure_predictor
 import kotlinx.coroutines.flow.asFlow
 import net.minecraft.core.Holder
 import net.minecraft.core.RegistryAccess
+import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.LevelHeightAccessor
 import net.minecraft.world.level.chunk.ChunkGenerator
@@ -15,10 +16,7 @@ import net.minecraft.world.level.levelgen.structure.StructureSet.StructureSelect
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager
 import settingdust.async_structure_placer.AsyncStructurePlacer
 import settingdust.async_structure_placer.AsyncStructurePlacerConfig
-import settingdust.async_structure_placer.util.StructurePlacementStrategyRegistry
-import settingdust.async_structure_placer.util.concurrent
-import settingdust.async_structure_placer.util.flatMap
-import settingdust.async_structure_placer.util.toList
+import settingdust.async_structure_placer.util.*
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.max
@@ -83,6 +81,13 @@ object StructurePredictor {
                             heightAccessor
                         )
                         stubResult?.let { (entry, stub) ->
+                            if (heightAccessor is ServerLevel) {
+                                val chunk = ChunkAdapter.getStructureStartsChunk(heightAccessor, pos, false)
+                                val start = chunk?.getStartForStructure(entry.structure().value())
+                                if (start != null && start.isValid) {
+                                    return@let
+                                }
+                            }
                             result.add(StructureInfo(pos, entry.structure(), stub))
                         }
                     }

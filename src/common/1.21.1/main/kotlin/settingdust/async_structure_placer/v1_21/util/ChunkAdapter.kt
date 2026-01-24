@@ -7,16 +7,12 @@ import net.minecraft.world.level.chunk.status.ChunkStatus
 import settingdust.async_structure_placer.util.ChunkAdapter
 
 class ChunkAdapter : ChunkAdapter {
-    override fun touchStructureStarts(level: ServerLevel, pos: ChunkPos) {
-        level.chunkSource.getChunkFuture(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS, true)
-    }
-
     override fun getEmptyChunk(level: ServerLevel, pos: ChunkPos): ChunkAccess? {
         return level.getChunk(pos.x, pos.z, ChunkStatus.EMPTY, true)
     }
 
-    override fun getStructureStartsChunk(level: ServerLevel, pos: ChunkPos): ChunkAccess? {
-        return level.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS, true)
+    override fun getStructureStartsChunk(level: ServerLevel, pos: ChunkPos, required: Boolean): ChunkAccess? {
+        return level.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS, required)
     }
 
     override fun isStructureStartsOrAfter(chunk: ChunkAccess): Boolean {

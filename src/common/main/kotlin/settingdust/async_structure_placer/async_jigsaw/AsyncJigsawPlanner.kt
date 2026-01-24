@@ -22,7 +22,7 @@ import settingdust.async_structure_placer.util.ServiceLoaderUtil
 import kotlin.math.abs
 
 object AsyncJigsawPlanner {
-    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob() + CoroutineName("AsyncJigsawPlanner"))
     
     private val adapter: AsyncJigsawAdapter by lazy { ServiceLoaderUtil.findService() }
     

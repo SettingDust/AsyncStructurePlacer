@@ -34,7 +34,7 @@ import java.util.*
  */
 object CustomJigsawPlacement {
     private val LOGGER = LogUtils.getLogger()
-    private val asyncScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private val asyncScope = CoroutineScope(Dispatchers.Default + SupervisorJob() + CoroutineName("CustomJigsawPlacement"))
 
     /**
      * Expand jigsaw structure with streaming piece generation
