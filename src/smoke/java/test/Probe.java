@@ -99,11 +99,40 @@ public class Probe implements PreLaunchEntrypoint {
         if (checks.size() != 1) throw new AssertionError("prediction ran after close");
     }
 
+    private static void verifyProfiles() {
+        // Odd midpoint rounding changes across zero. A named connector can be at either end.
+        for (int sign : new int[] {-1, 1}) {
+            int a = sign * 11, b = sign * 170;
+            var box = new net.minecraft.world.level.levelgen.structure.BoundingBox(
+                    Math.min(a, b), 0, -3, Math.max(a, b), 5, 4);
+            var plain = RootBounds.Companion.of(box, false);
+            var named = RootBounds.Companion.of(box, true);
+            if (plain.getExtent() != 170 || plain.getOffset() != 91 ||
+                    named.getExtent() != 159 || named.getOffset() != 80) throw new AssertionError("root bounds");
+            for (int origin : new int[] {-1600, 0, 1600}) {
+                for (int anchor : new int[] {0, a, b}) {
+                    int center = (2 * origin + a + b - 2 * anchor) / 2;
+                    var profile = new StructureProfile(24, 256, anchor == 0 ? plain : named, 12, false);
+                    for (int edge : new int[] {center - 268, center + 268}) {
+                        if (Math.abs((edge >> 4) - (origin >> 4)) > profile.getRadius())
+                            throw new AssertionError("missed remote chunk");
+                    }
+                }
+            }
+        }
+        var root = new RootBounds(0, 0);
+        if (new StructureProfile(7, 116, root, 12, false).getRadius() != 8 ||
+                new StructureProfile(7, 117, root, 12, false).getRadius() != 9 ||
+                new StructureProfile(7, 80, new RootBounds(200, 100), 0, false).getRadius() != 13)
+            throw new AssertionError("chunk radius");
+    }
+
     @Override public void onPreLaunch() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         verifySharing();
         verifyPredictions();
+        verifyProfiles();
         try {
             var directory = Files.createTempDirectory(Path.of("."), "test-");
             try (var access = LevelStorageSource.createDefault(directory).createAccess("world")) {
@@ -125,6 +154,13 @@ public class Probe implements PreLaunchEntrypoint {
                     var placement = (RandomSpreadStructurePlacement) villages.value().placement();
                     System.out.println("ASP_GENERATE " + server.getWorldData().worldGenOptions().generateStructures());
                     for (var e : villages.value().structures()) {
+                        var range = (JigsawRange) e.structure().value();
+                        if (e.structure().unwrapKey().orElseThrow().location().getPath().equals("village_plains")) {
+                            var profile = StructureProfile.Companion.analyze(level, e.structure().value(), range);
+                            if (profile.getDepth() != 24 || profile.getDistance() != 256 || profile.getMargin() != 12
+                                    || profile.getRoot().getExtent() <= 0 || profile.getRadius() <= 16)
+                                throw new AssertionError("datapack profile " + profile);
+                        }
                         System.out.println("ASP_RANGE " + e.structure().unwrapKey() + " " + ((JigsawRange) e.structure().value()).aspDistance());
                     }
                     for (int i = 10; i < 30; i++) {

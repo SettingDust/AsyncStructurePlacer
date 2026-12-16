@@ -12,6 +12,7 @@ import settingdust.async_structure_placer.WorldPlans;
 @Mixin(ServerLevel.class)
 abstract class LevelPlans implements PlanOwner {
     @Unique private volatile WorldPlans asp$plans;
+    @Unique private final java.util.Map<java.util.UUID, net.minecraft.world.level.ChunkPos> asp$previous = new java.util.HashMap<>();
 
     @Override public synchronized WorldPlans aspPlans() {
         if (asp$plans == null) asp$plans = new WorldPlans((ServerLevel) (Object) this);
@@ -24,9 +25,17 @@ abstract class LevelPlans implements PlanOwner {
         var server = level.getServer();
         if (server.getTickCount() % 20 != 0 || !server.getWorldData().worldGenOptions().generateStructures()) return;
         if (level.players().isEmpty() && asp$plans == null) return;
-        var positions = new java.util.HashSet<net.minecraft.world.level.ChunkPos>();
-        for (var player : level.players()) positions.add(player.chunkPosition());
-        aspPlans().predict(positions);
+        var current = new java.util.HashMap<java.util.UUID, net.minecraft.world.level.ChunkPos>();
+        int speed = 1;
+        for (var player : level.players()) {
+            var pos = player.chunkPosition();
+            var old = asp$previous.get(player.getUUID());
+            current.put(player.getUUID(), pos);
+            if (old != null) speed = Math.max(speed, Math.min(8, pos.getChessboardDistance(old)));
+        }
+        asp$previous.clear();
+        asp$previous.putAll(current);
+        aspPlans().predict(new java.util.HashSet<>(current.values()), speed);
     }
 
     @Inject(method = "close", at = @At("HEAD"))

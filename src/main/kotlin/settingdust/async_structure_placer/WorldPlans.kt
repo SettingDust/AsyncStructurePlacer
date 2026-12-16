@@ -74,70 +74,79 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     }
 
     private var previous = emptySet<ChunkPos>()
+    private var previousSpeed = 1
 
     fun isPrepared(id: ResourceLocation, pos: ChunkPos) = predictions.prepared(Key(id, pos))
 
     // Only immutable positions cross from the server tick to the planner.
-    fun predict(players: Set<ChunkPos>) {
-        if (players == previous) return
+    @JvmOverloads
+    fun predict(players: Set<ChunkPos>, speed: Int = 1) {
+        if (players == previous && speed == previousSpeed) return
+        previousSpeed = speed
         previous = players.toSet()
         val snapshot = previous
         predictions.update {
             val distances = mutableMapOf<Key, Int>()
             for (group in predictedGroups.values) {
                 val placement = group.placement
-                val radius = maxOf(64, group.radius + 16)
+                val lead = group.lead(speed)
+                val radius = maxOf(64, group.radius + lead + minOf(placement.spacing(), 32))
                 for (player in snapshot) {
                     cells(player.x, player.z, radius, placement.spacing()) { x, z ->
                         val pos = placement.getPotentialStructureChunk(state.levelSeed, x, z)
                         val distance = player.getChessboardDistance(pos)
                         if (distance <= radius && placement.isStructureChunk(state, pos.x, pos.z)) {
-                            distances.merge(Key(group.id, pos), distance - group.radius, ::minOf)
+                            distances.merge(Key(group.id, pos), distance - group.radius - lead, ::minOf)
                         }
                     }
                 }
             }
-            distances.entries.sortedBy { it.value }.take(64).associate { it.key to (it.value <= 16) }
+            distances.entries.sortedBy { it.value }.take(64).associate { it.key to (it.value <= 0) }
         }
     }
 
     private data class Group(
         val id: ResourceLocation, val set: StructureSet,
-        val placement: RandomSpreadStructurePlacement, val radius: Int
-    )
+        val placement: RandomSpreadStructurePlacement, val profiles: List<StructureProfile>
+    ) {
+        val radius = profiles.maxOf { it.radius }.takeIf { it > 8 } ?: 0
+        private val baseline = profiles.maxOf { minOf(it.depth, Math.ceilDiv(it.distance, 16)) }.coerceIn(4, 32)
+        private val layoutMillis = AtomicLong()
+
+        fun record(millis: Long) {
+            // React to expensive layouts immediately, decay gradually for mixed structure sets.
+            layoutMillis.updateAndGet { maxOf(millis, it * 7 / 8) }
+        }
+
+        fun lead(speed: Int): Int {
+            val travel = Math.ceilDiv(layoutMillis.get() * speed, 1000L) + 4
+            return maxOf(baseline, travel.coerceAtMost(64).toInt())
+        }
+    }
 
     private val groups by lazy {
         state.possibleStructureSets().mapNotNull { holder ->
             val id = holder.unwrapKey().orElse(null)?.location() ?: return@mapNotNull null
             val set = holder.value()
             val placement = set.placement() as? RandomSpreadStructurePlacement ?: return@mapNotNull null
-            val distance = set.structures().maxOf { entry ->
-                val jigsaw = entry.structure().value() as? JigsawRange ?: return@mapNotNull null
-                jigsaw.aspDistance()
+            val profiles = set.structures().map { entry ->
+                val structure = entry.structure().value()
+                val range = structure as? JigsawRange ?: return@mapNotNull null
+                StructureProfile.analyze(level, structure, range)
             }
-            // Vanilla structures already have a local reference path. For extended
-            // packs allow a 48-block root offset plus the terrain adjustment.
-            val radius = if (distance <= 116) 0 else Math.ceilDiv(distance + 48 + 12, 16)
-            Group(id, set, placement, radius)
-        }
-            .also { sets ->
-                log.info("[ASP] planner active dimension={} sets={}", dimension, sets.size)
-                for ((id, set, _, radius) in sets) {
-                    val ranges = set.structures().joinToString { entry ->
-                        val holder = entry.structure()
-                        "${
-                            holder.unwrapKey().orElse(null)?.location()
-                        }=${(holder.value() as JigsawRange).aspDistance()}"
-                    }
-                    log.info(
-                        "[ASP] dimension={} set={} searchChunks={} max_distance_from_center=[{}]",
-                        dimension,
-                        id,
-                        radius,
-                        ranges
-                    )
+            Group(id, set, placement, profiles)
+        }.also { sets ->
+            log.info("[ASP] planner active dimension={} sets={}", dimension, sets.size)
+            for (group in sets) {
+                val ranges = group.set.structures().zip(group.profiles).joinToString { (entry, profile) ->
+                    "${entry.structure().unwrapKey().orElse(null)?.location()}=$profile"
                 }
+                log.info(
+                    "[ASP] dimension={} set={} searchChunks={} spacing={} separation={} profiles=[{}]",
+                    dimension, group.id, group.radius, group.placement.spacing(), group.placement.separation(), ranges
+                )
             }
+        }
     }
 
     private fun request(group: Group, pos: ChunkPos) = cache.request(Key(group.id, pos)) {
@@ -211,6 +220,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     }.iterator()
 
     private suspend fun generate(group: Group, pos: ChunkPos): StructureStart {
+        val begin = System.nanoTime()
         val prepared = predictions.take(Key(group.id, pos))
         if (prepared != null) reused.incrementAndGet()
         val attempts = prepared ?: candidates(group.set, pos, split = false)
@@ -218,6 +228,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             currentCoroutineContext().ensureActive()
             val start = expand()
             if (start.isValid) {
+                group.record((System.nanoTime() - begin) / 1_000_000)
                 start.boundingBox // populate the lazy bounds before sharing
                 return start
             }
