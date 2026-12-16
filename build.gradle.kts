@@ -9,6 +9,8 @@ group = "settingdust.async_structure_placer"
 base { archivesName = "async-structure-placer" }
 java.toolchain.languageVersion.set(JavaLanguageVersion.of(21))
 
+val mixinConfig = layout.projectDirectory.file("src/main/resources/async_structure_placer.mixins.json")
+
 cloche {
     metadata {
         modId = "async_structure_placer"
@@ -24,7 +26,7 @@ cloche {
             minecraftDefaults(project)
             includedClient()
             mappings { official() }
-            mixins.from("src/main/async_structure_placer.mixins.json")
+            mixins.from(mixinConfig)
             runs {
                 server()
                 client()
@@ -48,6 +50,12 @@ cloche {
             }
         }
     }
+}
+
+// Cloche already supplies the processed copy and registers it in Fabric metadata.
+tasks.processResources {
+    val original = mixinConfig.asFile
+    exclude { it.file == original }
 }
 
 val fabricMain = sourceSets["main"]
