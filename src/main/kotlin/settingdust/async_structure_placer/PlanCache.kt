@@ -1,34 +1,41 @@
 package settingdust.async_structure_placer
 
+import kotlinx.coroutines.*
+import kotlinx.coroutines.future.future
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.Executor
 
 /** A cancelled chunk must not cancel the plan shared with other chunks. */
-internal class PlanCache<K, V>(private val executor: Executor, private val capacity: Int) {
-    private val pending = mutableMapOf<K, CompletableFuture<V>>()
-    private val ready = LinkedHashMap<K, V>(16, 0.75f, true)
+internal class PlanCache<K, V>(dispatcher: CoroutineDispatcher, private val capacity: Int) : AutoCloseable {
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+    private val pending = mutableMapOf<K, Deferred<V>>()
+    private val ready = LinkedHashMap<K, Deferred<V>>(16, 0.75f, true)
 
     @Synchronized
-    fun request(key: K, compute: () -> V): CompletableFuture<V> {
-        if (ready.containsKey(key)) return CompletableFuture.completedFuture(ready.getValue(key))
-        pending[key]?.let { return it.copy() }
-        val future = CompletableFuture.supplyAsync(compute, executor)
-        pending[key] = future
-        future.whenComplete { value, error ->
+    fun request(key: K, compute: suspend () -> V): Deferred<V> {
+        ready[key]?.let { return it }
+        pending[key]?.takeUnless { it.isCancelled }?.let { return it }
+        val plan = scope.async { compute() }
+        pending[key] = plan
+        plan.invokeOnCompletion { error ->
             synchronized(this) {
-                pending.remove(key)
-                if (error == null) {
-                    ready[key] = value
+                if (pending.remove(key, plan) && error == null) {
+                    ready[key] = plan
                     if (ready.size > capacity) ready.remove(ready.keys.first())
                 }
             }
         }
-        return future.copy()
+        return plan
     }
-}
 
-internal fun <T> gather(tasks: List<CompletableFuture<T>>): CompletableFuture<List<T>> =
-    CompletableFuture.allOf(*tasks.toTypedArray()).thenApply { tasks.map { it.join() } }
+    // Only the waiter belongs to the chunk. Plans are siblings in the level scope.
+    fun <R> collect(tasks: List<Deferred<V>>, transform: (List<V>) -> R): CompletableFuture<R> =
+        scope.future(start = CoroutineStart.UNDISPATCHED) {
+            ensureActive()
+            transform(tasks.awaitAll())
+        }
+
+    override fun close() = scope.cancel()
+}
 
 internal inline fun cells(x: Int, z: Int, radius: Int, spacing: Int, visit: (Int, Int) -> Unit) {
     for (cx in Math.floorDiv(x - radius, spacing)..Math.floorDiv(x + radius, spacing)) {

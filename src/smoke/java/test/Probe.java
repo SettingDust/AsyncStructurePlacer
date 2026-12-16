@@ -20,19 +20,30 @@ public class Probe implements PreLaunchEntrypoint {
 
     private static void verifySharing() {
         var queue = new java.util.ArrayDeque<Runnable>();
-        var cache = new PlanCache<String, Integer>(queue::add, 2);
-        var cancelled = cache.request("a", () -> 42);
-        var observer = cache.request("a", () -> 0);
+        var dispatcher = kotlinx.coroutines.ExecutorsKt.from((java.util.concurrent.Executor) queue::add);
+        var cache = new PlanCache<String, Integer>(dispatcher, 2);
+        var computations = new java.util.concurrent.atomic.AtomicInteger();
+        var plan = cache.request("a", continuation -> { computations.incrementAndGet(); return 42; });
+        var shared = cache.request("a", continuation -> { computations.incrementAndGet(); return 0; });
+        if (plan != shared) throw new AssertionError("deduplication");
+        var cancelled = cache.collect(List.of(plan), List::getFirst);
+        var observer = cache.<Integer>collect(List.of(shared), List::getFirst);
         cancelled.cancel(false);
-        if (queue.size() != 1 || observer.isDone()) throw new AssertionError("deduplication");
-        queue.remove().run();
-        if (observer.join() != 42) throw new AssertionError("cancellation leaked");
-        var failure = cache.request("b", () -> { throw new IllegalStateException(); });
-        queue.remove().run();
+        while (!queue.isEmpty()) queue.remove().run();
+        if (computations.get() != 1) throw new AssertionError("expected exactly one computation");
+        if (observer.getNow(0) != 42) throw new AssertionError("cancellation leaked");
+        var failed = cache.request("b", continuation -> { throw new IllegalStateException(); });
+        var failure = cache.collect(List.of(failed), List::getFirst);
+        while (!queue.isEmpty()) queue.remove().run();
         if (!failure.isCompletedExceptionally()) throw new AssertionError("failure swallowed");
-        var retry = cache.request("b", () -> 1);
-        queue.remove().run();
-        if (retry.join() != 1) throw new AssertionError("failed plan cached");
+        var retry = cache.<Integer>collect(List.of(cache.request("b", continuation -> 1)), List::getFirst);
+        while (!queue.isEmpty()) queue.remove().run();
+        if (retry.getNow(0) != 1) throw new AssertionError("failed plan cached");
+        var queued = cache.request("c", continuation -> { throw new AssertionError("ran after close"); });
+        var waiting = cache.collect(List.of(queued), List::getFirst);
+        cache.close();
+        while (!queue.isEmpty()) queue.remove().run();
+        if (!waiting.isCancelled() || !queued.isCancelled()) throw new AssertionError("level cancellation");
     }
 
     @Override public void onPreLaunch() {

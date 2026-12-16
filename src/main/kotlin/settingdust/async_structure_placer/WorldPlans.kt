@@ -1,5 +1,8 @@
 package settingdust.async_structure_placer
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.level.ChunkPos
@@ -9,8 +12,9 @@ import net.minecraft.world.level.levelgen.WorldgenRandom
 import net.minecraft.world.level.levelgen.structure.StructureSet
 import net.minecraft.world.level.levelgen.structure.StructureStart
 import net.minecraft.world.level.levelgen.structure.placement.RandomSpreadStructurePlacement
+import org.slf4j.LoggerFactory
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 interface PlanOwner {
     fun aspPlans(): WorldPlans
@@ -23,6 +27,8 @@ interface LocalView {
 
 class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     companion object {
+        private val log = LoggerFactory.getLogger("async_structure_placer")
+
         init {
             // Vanilla exposes its rotation map before filling it. Warm it once
             // under the JVM class initialization lock before workers can run.
@@ -33,11 +39,15 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     private val state = level.chunkSource.generatorState
     private val generator = level.chunkSource.generator
     private val storage = PlanStorage(level)
-    private val workers = Executors.newFixedThreadPool(2) { task ->
-        Thread(task, "Jigsaw planning ${level.dimension().location()}").apply { isDaemon = true }
-    }
+    private val dimension = level.dimension().location()
+    private val generated = AtomicLong()
+    private val restored = AtomicLong()
+    private val rejected = AtomicLong()
+    private val remoteViews = AtomicLong()
+
     private data class Key(val id: ResourceLocation, val pos: ChunkPos)
-    private val cache = PlanCache<Key, StructureStart>(workers, 256)
+
+    private val cache = PlanCache<Key, StructureStart>(Dispatchers.Default.limitedParallelism(2), 256)
 
     private data class Group(
         val id: ResourceLocation, val set: StructureSet,
@@ -58,12 +68,62 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             val radius = if (distance <= 116) 0 else Math.ceilDiv(distance + 48 + 12, 16)
             Group(id, set, placement, radius)
         }
+            .also { sets ->
+                log.info("[ASP] planner active dimension={} sets={}", dimension, sets.size)
+                for ((id, set, _, radius) in sets) {
+                    val ranges = set.structures().joinToString { entry ->
+                        val holder = entry.structure()
+                        "${
+                            holder.unwrapKey().orElse(null)?.location()
+                        }=${(holder.value() as JigsawRange).aspDistance()}"
+                    }
+                    log.info(
+                        "[ASP] dimension={} set={} searchChunks={} max_distance_from_center=[{}]",
+                        dimension,
+                        id,
+                        radius,
+                        ranges
+                    )
+                }
+            }
     }
 
     private fun request(group: Group, pos: ChunkPos) = cache.request(Key(group.id, pos)) {
-        if (group.radius == 0) generate(group.set, pos)
-        else storage.resolve(group.id, pos) { generate(group.set, pos) }
+        val begin = System.nanoTime()
+        var fromDisk = false
+        try {
+            val start = if (group.radius == 0) generate(group.set, pos) else {
+                fromDisk = true
+                storage.resolve(group.id, pos) {
+                    fromDisk = false
+                    generate(group.set, pos)
+                }
+            }
+            val elapsed = (System.nanoTime() - begin) / 1_000_000
+            val source = if (fromDisk) "disk" else "generated"
+            if (start.isValid) {
+                val count = (if (fromDisk) restored else generated).incrementAndGet()
+                if (group.radius > 0 || count == 1L) {
+                    log.info(
+                        "[ASP] plan source={} dimension={} set={} origin={} structure={} pieces={} elapsedMs={}",
+                        source, dimension, group.id, pos, structureId(start), start.pieces.size, elapsed
+                    )
+                }
+            } else {
+                rejected.incrementAndGet()
+            }
+            start
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            log.error("[ASP] plan failed dimension=$dimension set=${group.id} origin=$pos", error)
+            throw error
+        }
     }
+
+    private fun structureId(start: StructureStart) =
+        level.registryAccess().registryOrThrow(net.minecraft.core.registries.Registries.STRUCTURE)
+            .getKey(start.structure)
 
     // Preserve vanilla weighted removal and biome rejection, including retries.
     private fun generate(set: StructureSet, pos: ChunkPos): StructureStart {
@@ -88,33 +148,60 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
 
     fun prepareStarts(chunk: ChunkAccess): CompletableFuture<List<StructureStart>> {
         val pos = chunk.pos
-        return gather(groups.mapNotNull { group ->
+        val tasks = groups.mapNotNull { group ->
             if (group.set.structures().any { chunk.getStartForStructure(it.structure().value())?.isValid == true }) null
             else if (group.placement.isStructureChunk(state, pos.x, pos.z)) request(group, pos)
             else null
-        })
+        }
+        return cache.collect(tasks) { it }
     }
 
     fun prepareView(chunk: ChunkAccess): CompletableFuture<List<StructureStart>> {
         val target = chunk.pos
-        val tasks = mutableListOf<CompletableFuture<StructureStart>>()
+        val tasks = mutableListOf<Deferred<StructureStart>>()
         for (group in groups) {
             if (group.radius <= 8) continue
             val placement = group.placement
             cells(target.x, target.z, group.radius, placement.spacing()) { x, z ->
                 val pos = placement.getPotentialStructureChunk(state.levelSeed, x, z)
                 if (target.getChessboardDistance(pos) in 9..group.radius &&
-                    placement.isStructureChunk(state, pos.x, pos.z)) {
+                    placement.isStructureChunk(state, pos.x, pos.z)
+                ) {
                     tasks += request(group, pos)
                 }
             }
         }
-        return gather(tasks).thenApply { results ->
-            results.filter { it.isValid && it.boundingBox.intersects(
-                target.minBlockX, target.minBlockZ, target.maxBlockX, target.maxBlockZ
-            ) }
+        return cache.collect(tasks) { results ->
+            results.filter {
+                it.isValid && it.boundingBox.intersects(
+                    target.minBlockX, target.minBlockZ, target.maxBlockX, target.maxBlockZ
+                )
+            }.also { matches ->
+                if (matches.isNotEmpty()) {
+                    val count = remoteViews.incrementAndGet()
+                    if (count == 1L || count % 256 == 0L) {
+                        for (start in matches) {
+                            log.info(
+                                "[ASP] remote view dimension={} target={} origin={} structure={} distanceChunks={} views={}",
+                                dimension,
+                                target,
+                                start.chunkPos,
+                                structureId(start),
+                                target.getChessboardDistance(start.chunkPos),
+                                count
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
-    override fun close() = workers.shutdown()
+    override fun close() {
+        cache.close()
+        log.info(
+            "[ASP] closing dimension={} generated={} restored={} invalid={} remoteViews={}",
+            dimension, generated, restored, rejected, remoteViews
+        )
+    }
 }
