@@ -148,6 +148,7 @@ public class Probe implements PreLaunchEntrypoint {
                         ServerPacksSource.createPackRepository(access), List.of(dummy), new BlockPos(0, 80, 0))) {
                     server.initServer();
                     var level = server.overworld();
+                    LimitChecks.verify(level);
                     var state = level.getChunkSource().getGeneratorState();
                     var villages = state.possibleStructureSets().stream().filter(s ->
                             s.unwrapKey().orElseThrow().location().getPath().equals("villages")).findFirst().orElseThrow();
@@ -163,6 +164,7 @@ public class Probe implements PreLaunchEntrypoint {
                         }
                         System.out.println("ASP_RANGE " + e.structure().unwrapKey() + " " + ((JigsawRange) e.structure().value()).aspDistance());
                     }
+                    PredictionChecks.verify(level, villages.unwrapKey().orElseThrow().location(), placement);
                     for (int i = 10; i < 30; i++) {
                         var origin = placement.getPotentialStructureChunk(0, i * placement.spacing(), 0);
                         var target = new ChunkPos(origin.x + 10, origin.z);
@@ -202,7 +204,7 @@ public class Probe implements PreLaunchEntrypoint {
                         verifyIndex(start);
                         System.out.println("ASP_EDGE " + target + " origin=" + origin + " pieces=" + start.getPieces().size());
                         try (var restored = new WorldPlans(level)) {
-                            var copy = restored.prepareView(edge).join().stream().filter(s -> s.getChunkPos().equals(origin)).findFirst().orElseThrow();
+                            var copy = restored.restoreView(edge).join().stream().filter(s -> s.getChunkPos().equals(origin)).findFirst().orElseThrow();
                             if (copy.getPieces().size() != start.getPieces().size()) throw new AssertionError("reload");
                             verifyIndex(copy);
                         }
@@ -218,6 +220,7 @@ public class Probe implements PreLaunchEntrypoint {
                             .count();
                         System.out.println("ASP_BLOCKS " + villageBlocks);
                         if (villageBlocks == 0) continue;
+                        QueryChecks.verify(level, generated, start);
                         var center = level.getChunk(origin.x, origin.z, ChunkStatus.STRUCTURE_STARTS);
                         if (center.getStartForStructure(start.getStructure()) != start) throw new AssertionError("plan reuse");
                         System.out.println("ASP_WORLDGEN_OK");

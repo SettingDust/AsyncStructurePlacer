@@ -14,6 +14,9 @@ internal class PlanCache<K, V>(dispatcher: CoroutineDispatcher, private val capa
     fun contains(key: K) = key in pending || key in ready
 
     @Synchronized
+    fun ready(key: K) = key in ready
+
+    @Synchronized
     fun request(key: K, compute: suspend () -> V): Deferred<V> {
         ready[key]?.let { return it }
         pending[key]?.takeUnless { it.isCancelled }?.let { return it }

@@ -12,10 +12,15 @@ import settingdust.async_structure_placer.WorldPlans;
 @Mixin(ServerLevel.class)
 abstract class LevelPlans implements PlanOwner {
     @Unique private volatile WorldPlans asp$plans;
+    @Unique private Object asp$resources;
     @Unique private final java.util.Map<java.util.UUID, net.minecraft.world.level.ChunkPos> asp$previous = new java.util.HashMap<>();
 
     @Override public synchronized WorldPlans aspPlans() {
-        if (asp$plans == null) asp$plans = new WorldPlans((ServerLevel) (Object) this);
+        var level = (ServerLevel) (Object) this;
+        var resources = level.getServer().getResourceManager();
+        if (asp$plans == null) asp$plans = new WorldPlans(level);
+        else if (resources != asp$resources) asp$plans.invalidatePredictions();
+        asp$resources = resources;
         return asp$plans;
     }
 
@@ -26,16 +31,17 @@ abstract class LevelPlans implements PlanOwner {
         if (server.getTickCount() % 20 != 0 || !server.getWorldData().worldGenOptions().generateStructures()) return;
         if (level.players().isEmpty() && asp$plans == null) return;
         var current = new java.util.HashMap<java.util.UUID, net.minecraft.world.level.ChunkPos>();
-        int speed = 1;
+        var speeds = new java.util.LinkedHashMap<net.minecraft.world.level.ChunkPos, Integer>();
         for (var player : level.players()) {
             var pos = player.chunkPosition();
             var old = asp$previous.get(player.getUUID());
             current.put(player.getUUID(), pos);
-            if (old != null) speed = Math.max(speed, Math.min(8, pos.getChessboardDistance(old)));
+            int speed = old == null ? 1 : Math.clamp(pos.getChessboardDistance(old), 1, 8);
+            speeds.merge(pos, speed, Math::max);
         }
         asp$previous.clear();
         asp$previous.putAll(current);
-        aspPlans().predict(new java.util.HashSet<>(current.values()), speed);
+        aspPlans().predict(speeds);
     }
 
     @Inject(method = "close", at = @At("HEAD"))

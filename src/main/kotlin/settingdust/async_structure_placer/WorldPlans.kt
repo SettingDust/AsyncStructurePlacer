@@ -3,6 +3,9 @@ package settingdust.async_structure_placer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.future.future
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import net.minecraft.world.level.levelgen.structure.Structure
@@ -42,7 +45,6 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
 
     private val state = level.chunkSource.generatorState
     private val generator = level.chunkSource.generator
-    private val storage = PlanStorage(level)
     private val dimension = level.dimension().location()
     private val generated = AtomicLong()
     private val restored = AtomicLong()
@@ -50,62 +52,101 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     private val remoteViews = AtomicLong()
     private val reused = AtomicLong()
 
-    private data class Key(val id: ResourceLocation, val pos: ChunkPos)
+    // Group identity isolates queued checks and cached misses across a resource reload.
+    private data class Key(val group: Group, val pos: ChunkPos) {
+        val id get() = group.id
+    }
 
     private val cache = PlanCache<Key, StructureStart>(Dispatchers.Default.limitedParallelism(2), 256)
+    private val storage = PlanStorage(level, cache.scope)
 
     private val predictions = Predictions<Key, Iterator<() -> StructureStart>>(
         cache.scope, cache::contains,
         check = { key ->
             if (storage.exists(key.id, key.pos)) null else {
-                val group = predictedGroups.getValue(key.id)
+                val group = key.group
                 // hasNext runs the weighted selection up to the first yield, never the layout.
                 candidates(group.set, key.pos, split = true).also { it.hasNext() }
             }
         },
-        expand = { request(predictedGroups.getValue(it.id), it.pos) },
+        expand = { request(it.group, it.pos) },
         failed = { key, error -> log.warn("[ASP] prediction failed dimension={} key={}", dimension, key, error) }
     )
 
-    private val predictedGroups by lazy {
-        groups.filter { group ->
-            group.radius > 8 && group.set.structures().all { it.structure().value().javaClass == JigsawStructure::class.java }
-        }.associateBy { it.id }
+    private val predictedGroups get() = catalog.predicted
+    private inner class Catalog {
+        val groups by lazy { analyzeGroups() }
+        val byId by lazy { groups.associateBy { it.id } }
+        val predicted by lazy {
+            groups.filter { group ->
+                group.radius > 8 && group.set.structures().all { it.structure().value().javaClass == JigsawStructure::class.java }
+            }.associateBy { it.id }
+        }
+    }
+    @Volatile private var catalog = Catalog()
+    private val groups get() = catalog.groups
+
+    fun invalidatePredictions() {
+        catalog = Catalog()
+        previous = emptyMap()
+        predictions.update { emptyMap() }
     }
 
-    private var previous = emptySet<ChunkPos>()
-    private var previousSpeed = 1
+    @Volatile private var previous = emptyMap<ChunkPos, Int>()
 
-    fun isPrepared(id: ResourceLocation, pos: ChunkPos) = predictions.prepared(Key(id, pos))
+    fun isPrepared(id: ResourceLocation, pos: ChunkPos) = predictedGroups[id]?.let {
+        predictions.prepared(Key(it, pos))
+    } ?: false
 
-    // Only immutable positions cross from the server tick to the planner.
+    fun isReady(id: ResourceLocation, pos: ChunkPos) = predictedGroups[id]?.let {
+        cache.ready(Key(it, pos))
+    } ?: false
+
     @JvmOverloads
-    fun predict(players: Set<ChunkPos>, speed: Int = 1) {
-        if (players == previous && speed == previousSpeed) return
-        previousSpeed = speed
-        previous = players.toSet()
-        val snapshot = previous
-        predictions.update {
+    fun predict(players: Set<ChunkPos>, speed: Int = 1) = predict(players.associateWith { speed })
+
+    fun predict(players: Map<ChunkPos, Int>) {
+        if (players == previous) return
+        val snapshot = players.toMap()
+        previous = snapshot
+        predictions.update { targets(snapshot) }
+    }
+
+    // Give each distinct player position a turn before taking a second candidate.
+    private fun targets(players: Map<ChunkPos, Int>): Map<Key, Boolean> {
+        val eligible = predictedGroups.values
+        val queues = players.map { (player, speed) ->
             val distances = mutableMapOf<Key, Int>()
-            for (group in predictedGroups.values) {
+            for (group in eligible) {
                 val placement = group.placement
-                val lead = group.lead(speed)
+                val lead = group.lead(speed.coerceIn(1, 8))
                 val radius = maxOf(64, group.radius + lead + minOf(placement.spacing(), 32))
-                for (player in snapshot) {
-                    cells(player.x, player.z, radius, placement.spacing()) { x, z ->
-                        val pos = placement.getPotentialStructureChunk(state.levelSeed, x, z)
-                        val distance = player.getChessboardDistance(pos)
-                        if (distance <= radius && placement.isStructureChunk(state, pos.x, pos.z)) {
-                            distances.merge(Key(group.id, pos), distance - group.radius - lead, ::minOf)
-                        }
+                cells(player.x, player.z, radius, placement.spacing()) { x, z ->
+                    val pos = placement.getPotentialStructureChunk(state.levelSeed, x, z)
+                    val distance = player.getChessboardDistance(pos)
+                    if (distance <= radius && placement.isStructureChunk(state, pos.x, pos.z)) {
+                        distances[Key(group, pos)] = distance - group.radius - lead
                     }
                 }
             }
-            distances.entries.sortedBy { it.value }.take(64).associate { it.key to (it.value <= 0) }
+            distances.entries.sortedBy { it.value }.take(64).iterator()
         }
+        val result = linkedMapOf<Key, Boolean>()
+        while (result.size < 64 && queues.any { it.hasNext() }) {
+            for (queue in queues) {
+                while (queue.hasNext()) {
+                    val (key, distance) = queue.next()
+                    val old = result.putIfAbsent(key, distance <= 0)
+                    if (old == null) break
+                    if (distance <= 0) result[key] = true
+                }
+                if (result.size == 64) break
+            }
+        }
+        return result
     }
 
-    private data class Group(
+    private class Group(
         val id: ResourceLocation, val set: StructureSet,
         val placement: RandomSpreadStructurePlacement, val profiles: List<StructureProfile>
     ) {
@@ -124,7 +165,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         }
     }
 
-    private val groups by lazy {
+    private fun analyzeGroups() =
         state.possibleStructureSets().mapNotNull { holder ->
             val id = holder.unwrapKey().orElse(null)?.location() ?: return@mapNotNull null
             val set = holder.value()
@@ -147,20 +188,14 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                 )
             }
         }
-    }
 
-    private fun request(group: Group, pos: ChunkPos) = cache.request(Key(group.id, pos)) {
+    private fun request(group: Group, pos: ChunkPos) = cache.request(Key(group, pos)) {
         val begin = System.nanoTime()
-        var fromDisk = false
         try {
-            val start = if (group.radius == 0) generate(group, pos) else {
-                fromDisk = true
-                storage.resolve(group.id, pos) {
-                    fromDisk = false
-                    generate(group, pos)
-                }
-            }
-            if (group.radius > 0 && start.isValid) {
+            val saved = storage.load(group.id, pos)
+            val fromDisk = saved != null
+            val start = saved ?: generate(group, pos)
+            if ((fromDisk || group.radius > 0) && start.isValid) {
                 // StructureStart is final until the runtime mixin adds IndexedStart.
                 @Suppress("CAST_NEVER_SUCCEEDS")
                 PieceIndex.build(start.pieces)?.let { (start as IndexedStart).aspSetPieceIndex(it) }
@@ -221,7 +256,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
 
     private suspend fun generate(group: Group, pos: ChunkPos): StructureStart {
         val begin = System.nanoTime()
-        val prepared = predictions.take(Key(group.id, pos))
+        val prepared = predictions.take(Key(group, pos))
         if (prepared != null) reused.incrementAndGet()
         val attempts = prepared ?: candidates(group.set, pos, split = false)
         for (expand in attempts) {
@@ -238,50 +273,54 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
 
     fun prepareStarts(chunk: ChunkAccess): CompletableFuture<List<StructureStart>> {
         val pos = chunk.pos
-        val tasks = groups.mapNotNull { group ->
-            if (group.set.structures().any { chunk.getStartForStructure(it.structure().value())?.isValid == true }) null
-            else if (group.placement.isStructureChunk(state, pos.x, pos.z)) request(group, pos)
-            else null
+        val existing = chunk.allStarts.values.filter { it.isValid }.map { it.structure }.toSet()
+        return cache.scope.future {
+            groups.mapNotNull { group ->
+                if (group.set.structures().any { it.structure().value() in existing }) return@mapNotNull null
+                if (!group.placement.isStructureChunk(state, pos.x, pos.z) && !storage.exists(group.id, pos))
+                    return@mapNotNull null
+                async {
+                    request(group, pos).await().also { if (group.radius > 0) storage.pin(group.id, it) }
+                }
+            }.awaitAll()
         }
-        return cache.collect(tasks) { it }
     }
 
-    fun prepareView(chunk: ChunkAccess): CompletableFuture<List<StructureStart>> {
-        val target = chunk.pos
-        val tasks = mutableListOf<Deferred<StructureStart>>()
-        for (group in groups) {
+    fun prepareView(chunk: ChunkAccess) = view(chunk.pos, discover = true)
+    fun restoreView(chunk: ChunkAccess) = view(chunk.pos, discover = false)
+
+    private fun view(target: ChunkPos, discover: Boolean): CompletableFuture<List<StructureStart>> = cache.scope.future {
+        val snapshot = catalog
+        val candidates = linkedSetOf<Key>()
+        for (origin in storage.at(target)) {
+            if (target.getChessboardDistance(origin.pos) <= 8) continue
+            val group = snapshot.byId[origin.id] ?: continue
+            candidates.add(Key(group, origin.pos))
+        }
+        if (discover) for (group in snapshot.groups) {
             if (group.radius <= 8) continue
             val placement = group.placement
             cells(target.x, target.z, group.radius, placement.spacing()) { x, z ->
                 val pos = placement.getPotentialStructureChunk(state.levelSeed, x, z)
                 if (target.getChessboardDistance(pos) in 9..group.radius &&
                     placement.isStructureChunk(state, pos.x, pos.z)
-                ) {
-                    tasks += request(group, pos)
-                }
+                ) candidates.add(Key(group, pos))
             }
         }
-        return cache.collect(tasks) { results ->
-            results.filter {
-                it.isValid && it.boundingBox.intersects(
-                    target.minBlockX, target.minBlockZ, target.maxBlockX, target.maxBlockZ
-                )
-            }.also { matches ->
-                if (matches.isNotEmpty()) {
-                    val count = remoteViews.incrementAndGet()
-                    if (count == 1L || count % 256 == 0L) {
-                        for (start in matches) {
-                            log.info(
-                                "[ASP] remote view dimension={} target={} origin={} structure={} distanceChunks={} views={}",
-                                dimension,
-                                target,
-                                start.chunkPos,
-                                structureId(start),
-                                target.getChessboardDistance(start.chunkPos),
-                                count
-                            )
-                        }
-                    }
+        candidates.map { key ->
+            async {
+                val start = request(key.group, key.pos).await()
+                if (!start.isValid || !start.boundingBox.intersects(
+                        target.minBlockX, target.minBlockZ, target.maxBlockX, target.maxBlockZ
+                    )) return@async null
+                if (discover) storage.pin(key.id, start)
+                start
+            }
+        }.awaitAll().filterNotNull().also { matches ->
+            if (matches.isNotEmpty()) {
+                val count = remoteViews.incrementAndGet()
+                if (count == 1L || count % 256 == 0L) {
+                    log.info("[ASP] remote view dimension={} target={} matches={} views={}", dimension, target, matches.size, count)
                 }
             }
         }

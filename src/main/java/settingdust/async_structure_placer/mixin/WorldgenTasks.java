@@ -41,11 +41,12 @@ abstract class WorldgenTasks {
         if (!context.level().getServer().getWorldData().worldGenOptions().generateStructures()) return vanilla;
         // Loading skips reference generation for a partially saved protochunk.
         if (step.targetStatus() == ChunkStatus.STRUCTURE_STARTS &&
-                (!chunk.getPersistedStatus().isOrAfter(ChunkStatus.STRUCTURE_REFERENCES) ||
-                chunk.getPersistedStatus().isOrAfter(ChunkStatus.FEATURES))) return vanilla;
-        var plans = ((PlanOwner) context.level()).aspPlans().prepareView(chunk);
+                !chunk.getPersistedStatus().isOrAfter(ChunkStatus.STRUCTURE_REFERENCES)) return vanilla;
+        var planner = ((PlanOwner) context.level()).aspPlans();
+        var plans = chunk.getPersistedStatus().isOrAfter(ChunkStatus.FEATURES)
+                ? planner.restoreView(chunk) : planner.prepareView(chunk);
         return vanilla.thenCombine(plans, (result, starts) -> {
-            if (!starts.isEmpty()) ((LocalView) result).aspSetStarts(starts);
+            ((LocalView) result).aspSetStarts(starts);
             return result;
         });
     }

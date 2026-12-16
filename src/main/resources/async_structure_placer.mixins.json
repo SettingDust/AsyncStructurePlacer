@@ -2,6 +2,6 @@
   "required": true,
   "package": "settingdust.async_structure_placer.mixin",
   "compatibilityLevel": "JAVA_21",
-  "mixins": ["JigsawLimits", "LevelPlans", "ChunkView", "PaletteCache", "WorldgenTasks", "StructureQueries", "IndexedPlacement"],
+  "mixins": ["JigsawLimits", "LevelPlans", "ChunkView", "FullChunkView", "PaletteCache", "WorldgenTasks", "StructureQueries", "IndexedPlacement"],
   "injectors": { "defaultRequire": 1 }
 }

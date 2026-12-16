@@ -16,6 +16,8 @@ import settingdust.async_structure_placer.JigsawRange;
 
 @Mixin(JigsawStructure.class)
 abstract class JigsawLimits implements JigsawRange {
+    private static final int ASP_MAX_DISTANCE = 2048;
+
     @Shadow @Final private int maxDistanceFromCenter;
     @Shadow @Final private int maxDepth;
     @Shadow @Final private Holder<StructureTemplatePool> startPool;
@@ -29,11 +31,11 @@ abstract class JigsawLimits implements JigsawRange {
     @Override public List<PoolAliasBinding> aspAliases() { return poolAliases; }
 
     @ModifyConstant(method = "lambda$static$10", constant = @Constant(intValue = 128))
-    private static int asp$distance(int original) { return 256; }
+    private static int asp$distance(int original) { return ASP_MAX_DISTANCE; }
 
     @ModifyConstant(method = "lambda$static$10", constant = @Constant(intValue = 20))
-    private static int asp$depth(int original) { return 32; }
+    private static int asp$depth(int original) { return 256; }
 
     @ModifyConstant(method = "verifyRange", constant = @Constant(intValue = 128))
-    private static int asp$withTerrain(int original) { return 256 + 12; }
+    private static int asp$withTerrain(int original) { return ASP_MAX_DISTANCE + 12; }
 }
