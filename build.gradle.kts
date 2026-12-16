@@ -31,6 +31,10 @@ cloche {
             }
             dependencies {
                 modImplementation("net.fabricmc:fabric-language-kotlin:1.13.11+kotlin.2.3.21")
+                modRuntimeOnly("net.fabricmc.fabric-api:fabric-api:0.116.19+1.21.1")
+                modRuntimeOnly("maven.modrinth:structure-layout-optimizer:1.0.13+1.21.1-fabric")
+                // Resourceful Config shares the version number across loaders.
+                modRuntimeOnly("maven.modrinth:resourceful-config:dQh99ERC")
                 if (providers.gradleProperty("testC2me").isPresent) {
                     val notation = "maven.modrinth:c2me-fabric:0.4.0-alpha.0.30+1.21.1"
                     val bundle = configurations.detachedConfiguration(project.dependencies.create(notation))
@@ -64,6 +68,13 @@ tasks.register<JavaExec>("worldgenSmoke") {
     systemProperty("java.awt.headless", true)
     doFirst {
         workingDir.mkdirs()
+        // Fabric scans java.class.path directly and cannot see Gradle’s manifest-only classpath JAR.
+        if (File.separatorChar == '\\') {
+            val argsFile = temporaryDir.resolve("classpath.args")
+            argsFile.writeText("-cp \"${classpath.asPath.replace(File.separatorChar, '/')}\"")
+            classpath = files()
+            jvmArgs("@${argsFile.absolutePath}")
+        }
         systemProperty("fabric.classPathGroups", listOf(fabricMain, smoke).joinToString(File.pathSeparator.repeat(2)) {
             it.output.files.filter { f -> f.exists() }.joinToString(File.pathSeparator) { f -> f.absolutePath }
         })
