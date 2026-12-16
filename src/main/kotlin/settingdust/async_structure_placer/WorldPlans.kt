@@ -99,6 +99,11 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                     generate(group.set, pos)
                 }
             }
+            if (group.radius > 0 && start.isValid) {
+                // StructureStart is final until the runtime mixin adds IndexedStart.
+                @Suppress("CAST_NEVER_SUCCEEDS")
+                PieceIndex.build(start.pieces)?.let { (start as IndexedStart).aspSetPieceIndex(it) }
+            }
             val elapsed = (System.nanoTime() - begin) / 1_000_000
             val source = if (fromDisk) "disk" else "generated"
             if (start.isValid) {

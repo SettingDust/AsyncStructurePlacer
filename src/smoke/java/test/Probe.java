@@ -18,6 +18,29 @@ public class Probe implements PreLaunchEntrypoint {
     public static volatile ChunkPos delayed;
     public static volatile boolean checked;
 
+    private static void verifyIndex(net.minecraft.world.level.levelgen.structure.StructureStart start) {
+        var index = ((IndexedStart) (Object) start).aspPieceIndex();
+        if (index == null) throw new AssertionError("missing piece index");
+        var pieces = start.getPieces();
+        var box = start.getBoundingBox();
+        if (index.candidates(pieces, box) != pieces) throw new AssertionError("multi-chunk clip");
+        long scanned = 0, indexed = 0;
+        for (int x = box.minX() >> 4; x <= (box.maxX() >> 4); x++) {
+            for (int z = box.minZ() >> 4; z <= (box.maxZ() >> 4); z++) {
+                var clip = new net.minecraft.world.level.levelgen.structure.BoundingBox(
+                    x * 16, -63, z * 16, x * 16 + 15, 319, z * 16 + 15);
+                var candidates = index.candidates(pieces, clip);
+                var expected = pieces.stream().filter(p -> p.getBoundingBox().intersects(clip)).toList();
+                var actual = candidates.stream().filter(p -> p.getBoundingBox().intersects(clip)).toList();
+                if (!expected.equals(actual)) throw new AssertionError("piece order at " + x + "," + z);
+                scanned += pieces.size();
+                indexed += candidates.size();
+            }
+        }
+        if (indexed >= scanned) throw new AssertionError("no pruning");
+        System.out.println("ASP_INDEX scanned=" + scanned + " candidates=" + indexed);
+    }
+
     private static void verifySharing() {
         var queue = new java.util.ArrayDeque<Runnable>();
         var dispatcher = kotlinx.coroutines.ExecutorsKt.from((java.util.concurrent.Executor) queue::add);
@@ -85,10 +108,12 @@ public class Probe implements PreLaunchEntrypoint {
                         var match = view.stream().filter(s -> s.getChunkPos().equals(origin)).findFirst();
                         if (match.isEmpty()) continue;
                         var start = match.get();
+                        verifyIndex(start);
                         System.out.println("ASP_EDGE " + target + " origin=" + origin + " pieces=" + start.getPieces().size());
                         try (var restored = new WorldPlans(level)) {
                             var copy = restored.prepareView(edge).join().stream().filter(s -> s.getChunkPos().equals(origin)).findFirst().orElseThrow();
                             if (copy.getPieces().size() != start.getPieces().size()) throw new AssertionError("reload");
+                            verifyIndex(copy);
                         }
                         if (level.getChunkSource().getChunk(origin.x, origin.z, ChunkStatus.STRUCTURE_STARTS, false) != null)
                             throw new AssertionError("origin loaded during discovery");
