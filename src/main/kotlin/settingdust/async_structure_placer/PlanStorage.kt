@@ -21,10 +21,18 @@ internal class PlanStorage(private val level: ServerLevel) {
         .resolve("async_structure_placer/v1")
     private val context = StructurePieceSerializationContext.fromLevel(level)
 
-    suspend fun resolve(id: ResourceLocation, pos: ChunkPos, generate: () -> StructureStart): StructureStart {
+    private fun path(id: ResourceLocation, pos: ChunkPos): java.nio.file.Path {
         val hash = Hashing.murmur3_128().hashString("${level.seed}:$id", Charsets.UTF_8)
         val directory = root.resolve(hash.toString())
-        val path = directory.resolve("${pos.x}.${pos.z}.nbt")
+        return directory.resolve("${pos.x}.${pos.z}.nbt")
+    }
+
+    suspend fun exists(id: ResourceLocation, pos: ChunkPos) =
+        withContext(Dispatchers.IO) { Files.exists(path(id, pos)) }
+
+    suspend fun resolve(id: ResourceLocation, pos: ChunkPos, generate: suspend () -> StructureStart): StructureStart {
+        val path = path(id, pos)
+        val directory = path.parent
         val tag = withContext(Dispatchers.IO) {
             if (Files.exists(path)) NbtIo.readCompressed(path, NbtAccounter.unlimitedHeap()) else null
         }

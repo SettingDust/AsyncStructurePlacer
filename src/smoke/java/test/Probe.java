@@ -69,10 +69,41 @@ public class Probe implements PreLaunchEntrypoint {
         if (!waiting.isCancelled() || !queued.isCancelled()) throw new AssertionError("level cancellation");
     }
 
+    private static void verifyPredictions() {
+        var queue = new java.util.ArrayDeque<Runnable>();
+        var dispatcher = kotlinx.coroutines.ExecutorsKt.from((java.util.concurrent.Executor) queue::add);
+        var cache = new PlanCache<String, Integer>(dispatcher, 4);
+        var checks = new java.util.ArrayList<String>();
+        var errors = new java.util.ArrayList<Exception>();
+        var predictions = new Predictions<String, Integer>(cache.getScope(), cache::contains,
+                (key, continuation) -> { checks.add(key); return 42; },
+                key -> cache.request(key, continuation -> 99),
+                (key, error) -> { errors.add(error); return kotlin.Unit.INSTANCE; });
+        predictions.update(() -> java.util.Map.of("obsolete", false));
+        predictions.update(() -> java.util.Map.of("far", false));
+        queue.remove().run(); // enqueue the check without executing it
+        var required = cache.request("far", continuation -> predictions.take("far", continuation));
+        var duplicate = cache.request("far", continuation -> 0);
+        var result = cache.<Integer>collect(List.of(required), List::getFirst);
+        while (!queue.isEmpty()) queue.remove().run();
+        if (duplicate != required || result.getNow(0) != 42 || !checks.equals(List.of("far")))
+            throw new AssertionError("prediction handoff " + checks);
+        predictions.update(() -> java.util.Map.of("near", true, "far", false));
+        while (!queue.isEmpty()) queue.remove().run();
+        if (!cache.contains("near") || checks.size() != 1 || !errors.isEmpty())
+            throw new AssertionError("nearby promotion " + errors);
+        predictions.update(() -> java.util.Map.of("closed", false));
+        cache.close();
+        predictions.close();
+        while (!queue.isEmpty()) queue.remove().run();
+        if (checks.size() != 1) throw new AssertionError("prediction ran after close");
+    }
+
     @Override public void onPreLaunch() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         verifySharing();
+        verifyPredictions();
         try {
             var directory = Files.createTempDirectory(Path.of("."), "test-");
             try (var access = LevelStorageSource.createDefault(directory).createAccess("world")) {
@@ -99,6 +130,16 @@ public class Probe implements PreLaunchEntrypoint {
                     for (int i = 10; i < 30; i++) {
                         var origin = placement.getPotentialStructureChunk(0, i * placement.spacing(), 0);
                         var target = new ChunkPos(origin.x + 10, origin.z);
+                        if (i == 10) {
+                            var planner = ((PlanOwner) level).aspPlans();
+                            var id = villages.unwrapKey().orElseThrow().location();
+                            planner.predict(java.util.Set.of(new ChunkPos(origin.x + 48, origin.z)));
+                            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(60);
+                            while (!planner.isPrepared(id, origin)) {
+                                if (System.nanoTime() >= deadline) throw new AssertionError("prediction timeout");
+                                Thread.sleep(10);
+                            }
+                        }
                         delayed = target;
                         checked = false;
                         var edge = level.getChunk(target.x, target.z, ChunkStatus.STRUCTURE_REFERENCES);
@@ -108,6 +149,20 @@ public class Probe implements PreLaunchEntrypoint {
                         var match = view.stream().filter(s -> s.getChunkPos().equals(origin)).findFirst();
                         if (match.isEmpty()) continue;
                         var start = match.get();
+                        if (i == 10) {
+                            var planner = ((PlanOwner) level).aspPlans();
+                            if (planner.isPrepared(villages.unwrapKey().orElseThrow().location(), origin))
+                                throw new AssertionError("prediction not consumed");
+                            var gen = level.getChunkSource().getGenerator();
+                            var village = start.getStructure();
+                            var direct = village.generate(level.registryAccess(), gen, gen.getBiomeSource(),
+                                    state.randomState(), server.getStructureManager(), level.getSeed(), origin, 0, level,
+                                    village.biomes()::contains);
+                            var ctx = net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext.fromLevel(level);
+                            if (!start.createTag(ctx, origin).equals(direct.createTag(ctx, origin)))
+                                throw new AssertionError("predicted layout differs from direct generation");
+                            System.out.println("ASP_PREDICTION_OK " + origin);
+                        }
                         verifyIndex(start);
                         System.out.println("ASP_EDGE " + target + " origin=" + origin + " pieces=" + start.getPieces().size());
                         try (var restored = new WorldPlans(level)) {
