@@ -1,0 +1,15 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "settingdust.async_structure_placer.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "async_structure_placer.refmap.json",
+  "mixins": [
+    "ChunkAccessMixin",
+    "MinecraftServerMixin",
+    "StructureManagerAccessor",
+    "StructureTemplatePaletteMixin"
+  ],
+  "client": [
+  ]
+}

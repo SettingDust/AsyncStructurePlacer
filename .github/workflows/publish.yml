@@ -52,29 +52,22 @@ jobs:
           curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
 
           files: |
-            build/libs/!(*-@(fabric*|neoforge*|forge*|sources)).jar
-            build/libs/*-@(fabric-*|neoforge-*|forge-*|sources).jar
+            build/libs/*-fabric-1.21.jar
 
           version: ${{ github.ref_name }}
 
           loaders: |
-            forge
-            neoforge
             fabric
 
           game-versions: |
-            1.20.1
-            [1.21,)
+            1.21.1
 
           game-version-filter: releases
 
           dependencies: |
             fabric-language-kotlin
-            kotlin-for-forge
-            preloading-tricks
 
           java: |
-            17
             21
 
       - name: Update CHANGELOG

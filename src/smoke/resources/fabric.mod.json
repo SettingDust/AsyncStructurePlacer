@@ -1,0 +1,5 @@
+{
+  "schemaVersion": 1, "id": "asp_smoke", "version": "1.0.0",
+  "mixins": ["smoke.mixins.json"],
+  "entrypoints": {"preLaunch": ["test.Probe"]}
+}
