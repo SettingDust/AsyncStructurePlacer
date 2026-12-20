@@ -4,7 +4,7 @@
 
 默认 `worldgenSmoke` 保留调度、预测、边界、引用、查询、恢复和实际放置检查。实验代码已清理，旧 `-Pscenario`、`-Pstream` 等参数不再生效。历史结果见[原版拼图实验报告](docs/proposals/vanilla-jigsaw-limits.md)，请勿把旧命令跑出的默认回归当作实验复现。
 
-当前优先级为普通 minecraft:jigsaw 半径 512，不改上限，暂停近似地形和放置修补，保留生产调度。[步行 JFR 对照](docs/proposals/vanilla-jigsaw-limits.md#半径-512-步行-jfr-对照) jfr37a–d 均提前完成。深栈样本中普通组样条映射约 6.41 GiB，占分配差额约 72%，执行样本仅 131/1895。历史 139 秒未复现。下一步先计数单列同 visitor 的样条重复子树，禁止跨列复用 NoiseChunk 绑定结果。
+当前定位为超大原版 Jigsaw 结构支持。对使用随机扩散放置且所有成员都提供 JigsawRange 的结构集，按最大影响半径决定是否接管新布局。超过 8 区块时整组处理，保留原版权重和候选回退顺序。范围缩小后仍恢复已有存档。共享缓存和两阶段预测保留，已移除样条映射缓存。下文实验优先级和 [步行 JFR 对照](docs/proposals/vanilla-jigsaw-limits.md#半径-512-步行-jfr-对照) 属于历史记录。
 
 [512 高差细化对照](docs/proposals/vanilla-jigsaw-limits.md#半径-512按高差细化还是只补中心点)：原版双种子六起点，P95 ≤2 格的逐列回退需 3.59–26.39 秒，补中心点最大误差 44 格，均不接生产。下一步检查实际建筑入口和道路接缝，而非所有尝试列。
 
@@ -38,7 +38,6 @@
 - [WorldPlans.kt](src/main/kotlin/settingdust/async_structure_placer/WorldPlans.kt) 每维度用 Default 的独立并发额度，实际规划 2，后台 1，查询交接另有 2。底层共享线程池。没有专用线程、抢占或固定延迟。
 - [PlanCache.kt](src/main/kotlin/settingdust/async_structure_placer/PlanCache.kt) 的两个 scope 共享 SupervisorJob 和容量 256 的缓存。实际请求命中预测只提升需求标记，复用原 Deferred，继续在原调度器执行。取消单个等待者不取消共享工作。卸载时一起取消。
 - [Predictions.kt](src/main/kotlin/settingdust/async_structure_placer/Predictions.kt) 串行选择目标、检查和展开。严格准入仍在，实际规划集合非空就暂停新预测。已运行的预测不占两路实际额度。持续需求可能导致预测饥饿，三路并行仍会争用 CPU、堆和内存带宽。
-- [SplineMappings.java](src/main/java/settingdust/async_structure_placer/SplineMappings.java) 默认启用，限同步规划内同列、同 visitor、同源对象。用户接受省略图兼容性检查，有状态模组存在风险。关闭用 `-Dasp.disableSplineCache=true`，smoke 用 `-PdisableSplineCache`。C2ME 可绕过该路径。禁止跨布局共享可变 NoiseChunk。
 - 保留原版路径的确定性和完整布局。新算法允许改变布局时独立验证种子确定性、覆盖、规模与放置。碰撞优化交给 SLO，通用噪声编译交给 C2ME。等高规划、按需分支、连接口重放等实验未接入生产。
 
 ## 最新证据

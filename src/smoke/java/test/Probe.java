@@ -194,6 +194,15 @@ public class Probe implements PreLaunchEntrypoint {
                     {"pack":{"pack_format":48,"description":"test"}}
                     """);
                 try (var input = Probe.class.getResourceAsStream("/village.json")) { Files.copy(input, structure); }
+                // The flat preset only includes villages and strongholds. Use the latter as a small Jigsaw set.
+                Files.writeString(structure.resolveSibling("small.json"), Files.readString(structure)
+                        .replace("256", "48").replace("24", "2"));
+                var smallSet = structure.getParent().resolveSibling("structure_set").resolve("strongholds.json");
+                Files.createDirectories(smallSet.getParent());
+                Files.writeString(smallSet, """
+                        {"structures":[{"structure":"minecraft:small","weight":1}],
+                         "placement":{"type":"minecraft:random_spread","spacing":128,"separation":8,"salt":745}}
+                        """);
                 var dummy = new TestFunction("asp", "asp", "empty", 60, 0L, true, h -> h.succeed());
                 try (var server = GameTestServer.create(Thread.currentThread(), access,
                         ServerPacksSource.createPackRepository(access), List.of(dummy), new BlockPos(0, 80, 0))) {
@@ -201,6 +210,17 @@ public class Probe implements PreLaunchEntrypoint {
                     var level = server.overworld();
                     LimitChecks.verify(level);
                     var state = level.getChunkSource().getGeneratorState();
+                    var small = state.possibleStructureSets().stream().filter(s ->
+                            s.unwrapKey().orElseThrow().location().getPath().equals("strongholds")).findFirst().orElseThrow().value();
+                    var smallPos = ((RandomSpreadStructurePlacement) small.placement()).getPotentialStructureChunk(level.getSeed(), -1024, 0);
+                    var blank = level.getChunk(smallPos.x, smallPos.z, ChunkStatus.EMPTY);
+                    var local = small.structures().getFirst().structure().value();
+                    if (((PlanOwner) level).aspPlans().prepareStarts(blank).join().stream()
+                            .anyMatch(start -> start.isValid() && start.getStructure() == local))
+                        throw new AssertionError("ASP planned a vanilla-range start");
+                    var vanilla = level.getChunk(smallPos.x, smallPos.z, ChunkStatus.STRUCTURE_STARTS).getStartForStructure(local);
+                    if (vanilla == null || !vanilla.isValid()) throw new AssertionError("missing vanilla start");
+                    System.out.println("ASP_VANILLA_OK " + smallPos);
                     var villages = state.possibleStructureSets().stream().filter(s ->
                             s.unwrapKey().orElseThrow().location().getPath().equals("villages")).findFirst().orElseThrow();
                     var placement = (RandomSpreadStructurePlacement) villages.value().placement();

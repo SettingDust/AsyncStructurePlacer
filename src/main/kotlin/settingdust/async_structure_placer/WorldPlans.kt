@@ -283,8 +283,9 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         return cache.scope.future(queries) {
             groups.mapNotNull { group ->
                 if (group.set.structures().any { it.structure().value() in existing }) return@mapNotNull null
-                if (!group.placement.isStructureChunk(state, pos.x, pos.z) && !storage.exists(group.id, pos))
-                    return@mapNotNull null
+                // A saved start still owns its origin after a datapack shrinks the set.
+                val extended = group.radius > 8 && group.placement.isStructureChunk(state, pos.x, pos.z)
+                if (!extended && !storage.exists(group.id, pos)) return@mapNotNull null
                 async {
                     request(group, pos).await().also { if (group.radius > 0) storage.pin(group.id, it) }
                 }
