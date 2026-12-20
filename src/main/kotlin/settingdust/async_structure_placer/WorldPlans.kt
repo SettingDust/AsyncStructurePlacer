@@ -255,7 +255,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                 level.registryAccess(), generator, generator.biomeSource, state.randomState(),
                 level.structureManager, state.levelSeed, pos, level, structure.biomes()::contains
             )
-            val stub = SplineMappings.planning { structure.findValidGenerationPoint(context) }.orElse(null) ?: continue
+            val stub = structure.findValidGenerationPoint(context).orElse(null) ?: continue
             yield { StructureStart(structure, pos, 0, stub.piecesBuilder.build()) }
         }
     }.iterator()
@@ -267,7 +267,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         val attempts = prepared ?: candidates(group.set, pos, split = false)
         for (expand in attempts) {
             currentCoroutineContext().ensureActive()
-            val start = SplineMappings.planning { expand() }
+            val start = expand()
             if (start.isValid) {
                 group.record((System.nanoTime() - begin) / 1_000_000)
                 start.boundingBox // populate the lazy bounds before sharing
