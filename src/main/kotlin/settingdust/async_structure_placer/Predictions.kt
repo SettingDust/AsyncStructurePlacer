@@ -5,12 +5,12 @@ import kotlinx.coroutines.channels.Channel
 
 /** One speculative lane. Required requests bypass the queue and claim any running check. */
 internal class Predictions<K, V : Any>(
-    private val scope: CoroutineScope,
-    private val known: (K) -> Boolean,
+    private val cache: PlanCache<K, *>,
     private val check: suspend (K) -> V?,
     private val expand: (K) -> Deferred<*>,
     private val failed: (K?, Exception) -> Unit
 ) : AutoCloseable {
+    private val scope = cache.predictionScope
     private val staged = mutableMapOf<K, Deferred<V?>>()
     private val updates = Channel<() -> Map<K, Boolean>>(Channel.CONFLATED)
 
@@ -29,16 +29,14 @@ internal class Predictions<K, V : Any>(
                     ensureActive()
                     if (latest !== update) break
                     try {
-                        if (known(key)) continue
-                        if (nearby) {
-                            expand(key).await()
-                        } else {
-                            val task = synchronized(staged) {
-                                if (!scope.isActive || known(key)) null
-                                else staged.getOrPut(key) { scope.async { check(key) } }
+                        val work = cache.admitPrediction {
+                            if (latest !== update || cache.contains(key)) null
+                            else if (nearby) expand(key)
+                            else synchronized(staged) {
+                                staged.getOrPut(key) { scope.async { check(key) } }
                             }
-                            task?.await()
                         }
+                        work?.await()
                     } catch (error: Exception) {
                         ensureActive()
                         synchronized(staged) { staged.remove(key) }

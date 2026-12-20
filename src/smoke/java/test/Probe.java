@@ -44,7 +44,7 @@ public class Probe implements PreLaunchEntrypoint {
     private static void verifySharing() {
         var queue = new java.util.ArrayDeque<Runnable>();
         var dispatcher = kotlinx.coroutines.ExecutorsKt.from((java.util.concurrent.Executor) queue::add);
-        var cache = new PlanCache<String, Integer>(dispatcher, 2);
+        var cache = new PlanCache<String, Integer>(dispatcher, dispatcher, 2);
         var computations = new java.util.concurrent.atomic.AtomicInteger();
         var plan = cache.request("a", continuation -> { computations.incrementAndGet(); return 42; });
         var shared = cache.request("a", continuation -> { computations.incrementAndGet(); return 0; });
@@ -69,15 +69,40 @@ public class Probe implements PreLaunchEntrypoint {
         if (!waiting.isCancelled() || !queued.isCancelled()) throw new AssertionError("level cancellation");
     }
 
+    private static void verifyDispatch() {
+        var near = new java.util.ArrayDeque<Runnable>();
+        var far = new java.util.ArrayDeque<Runnable>();
+        var cache = new PlanCache<String, Integer>(
+                kotlinx.coroutines.ExecutorsKt.from((java.util.concurrent.Executor) near::add),
+                kotlinx.coroutines.ExecutorsKt.from((java.util.concurrent.Executor) far::add), 4);
+        var predictions = new Predictions<String, Integer>(cache, (key, c) -> 42,
+                key -> cache.request(key, false, c -> 42), (key, error) -> { throw new AssertionError(error); });
+        predictions.update(() -> java.util.Map.of("check", false));
+        while (!far.isEmpty()) far.remove().run();
+        if (!predictions.prepared("check") || !near.isEmpty()) throw new AssertionError("check used demand dispatcher");
+        var p = cache.request("p", false, c -> 42);
+        var a = cache.request("a", c -> 1);
+        var b = cache.request("b", c -> 2);
+        if (cache.request("p", c -> 0) != p || near.size() != 2 || far.size() != 1)
+            throw new AssertionError("promotion rescheduled prediction");
+        while (!near.isEmpty()) near.remove().run();
+        if (!a.isCompleted() || !b.isCompleted() || p.isCompleted()) throw new AssertionError("dispatch isolation");
+        cache.close();
+        predictions.close();
+        while (!far.isEmpty()) far.remove().run();
+        if (!p.isCancelled()) throw new AssertionError("prediction outlived level");
+        System.out.println("ASP_DISPATCH_OK");
+    }
+
     private static void verifyPredictions() {
         var queue = new java.util.ArrayDeque<Runnable>();
         var dispatcher = kotlinx.coroutines.ExecutorsKt.from((java.util.concurrent.Executor) queue::add);
-        var cache = new PlanCache<String, Integer>(dispatcher, 4);
+        var cache = new PlanCache<String, Integer>(dispatcher, dispatcher, 4);
         var checks = new java.util.ArrayList<String>();
         var errors = new java.util.ArrayList<Exception>();
-        var predictions = new Predictions<String, Integer>(cache.getScope(), cache::contains,
+        var predictions = new Predictions<String, Integer>(cache,
                 (key, continuation) -> { checks.add(key); return 42; },
-                key -> cache.request(key, continuation -> 99),
+                key -> cache.request(key, false, continuation -> 99),
                 (key, error) -> { errors.add(error); return kotlin.Unit.INSTANCE; });
         predictions.update(() -> java.util.Map.of("obsolete", false));
         predictions.update(() -> java.util.Map.of("far", false));
@@ -92,6 +117,31 @@ public class Probe implements PreLaunchEntrypoint {
         while (!queue.isEmpty()) queue.remove().run();
         if (!cache.contains("near") || checks.size() != 1 || !errors.isEmpty())
             throw new AssertionError("nearby promotion " + errors);
+        // Drive the prediction loop ahead of the queued plans to make admission deterministic.
+        var hit = cache.request("hit", false, continuation -> 7);
+        if (cache.request("hit", continuation -> 0) != hit) throw new AssertionError("promotion replaced plan");
+        var miss = cache.request("miss", continuation -> { throw new IllegalStateException(); });
+        predictions.update(() -> java.util.Map.of("stale", true));
+        queue.removeLast().run();
+        if (cache.contains("stale")) throw new AssertionError("prediction admitted during demand");
+        predictions.update(() -> java.util.Map.of("fresh", true));
+        queue.removeLast().run(); // fail the miss while the promoted plan remains pending
+        if (!miss.isCancelled() || queue.size() != 1) throw new AssertionError("released promoted demand early");
+        while (!queue.isEmpty()) queue.remove().run();
+        if (!hit.isCompleted() || cache.contains("stale") || !cache.ready("fresh"))
+            throw new AssertionError("stale prediction or failed wakeup");
+        System.out.println("ASP_ADMISSION_OK");
+        cache.request("load0", continuation -> 0);
+        predictions.update(() -> java.util.Map.of("background", true));
+        queue.removeLast().run(); // the prediction loop reaches the demand gate
+        for (int i = 1; i <= 128; i++) {
+            cache.request("load" + i, continuation -> 0);
+            queue.remove().run(); // finish one, always leave its successor pending
+            if (queue.size() != 1 || cache.contains("background")) throw new AssertionError("early admission " + i);
+        }
+        while (!queue.isEmpty()) queue.remove().run();
+        if (!cache.ready("background")) throw new AssertionError("prediction did not recover");
+        System.out.println("ASP_CONTINUOUS_OK handoffs=128");
         predictions.update(() -> java.util.Map.of("closed", false));
         cache.close();
         predictions.close();
@@ -131,6 +181,7 @@ public class Probe implements PreLaunchEntrypoint {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         verifySharing();
+        verifyDispatch();
         verifyPredictions();
         verifyProfiles();
         try {

@@ -57,11 +57,17 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         val id get() = group.id
     }
 
-    private val cache = PlanCache<Key, StructureStart>(Dispatchers.Default.limitedParallelism(2), 256)
+    private val cache = PlanCache<Key, StructureStart>(
+        dispatcher = Dispatchers.Default.limitedParallelism(2),
+        predictionDispatcher = Dispatchers.Default.limitedParallelism(1),
+        capacity = 256
+    )
+    // Keep chunk orchestration responsive while both layout slots are computing.
+    private val queries = Dispatchers.Default.limitedParallelism(2)
     private val storage = PlanStorage(level, cache.scope)
 
     private val predictions = Predictions<Key, Iterator<() -> StructureStart>>(
-        cache.scope, cache::contains,
+        cache,
         check = { key ->
             if (storage.exists(key.id, key.pos)) null else {
                 val group = key.group
@@ -69,7 +75,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                 candidates(group.set, key.pos, split = true).also { it.hasNext() }
             }
         },
-        expand = { request(it.group, it.pos) },
+        expand = { request(it.group, it.pos, demand = false) },
         failed = { key, error -> log.warn("[ASP] prediction failed dimension={} key={}", dimension, key, error) }
     )
 
@@ -189,7 +195,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             }
         }
 
-    private fun request(group: Group, pos: ChunkPos) = cache.request(Key(group, pos)) {
+    private fun request(group: Group, pos: ChunkPos, demand: Boolean = true) = cache.request(Key(group, pos), demand) {
         val begin = System.nanoTime()
         try {
             val saved = storage.load(group.id, pos)
@@ -249,7 +255,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                 level.registryAccess(), generator, generator.biomeSource, state.randomState(),
                 level.structureManager, state.levelSeed, pos, level, structure.biomes()::contains
             )
-            val stub = structure.findValidGenerationPoint(context).orElse(null) ?: continue
+            val stub = SplineMappings.planning { structure.findValidGenerationPoint(context) }.orElse(null) ?: continue
             yield { StructureStart(structure, pos, 0, stub.piecesBuilder.build()) }
         }
     }.iterator()
@@ -261,7 +267,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         val attempts = prepared ?: candidates(group.set, pos, split = false)
         for (expand in attempts) {
             currentCoroutineContext().ensureActive()
-            val start = expand()
+            val start = SplineMappings.planning { expand() }
             if (start.isValid) {
                 group.record((System.nanoTime() - begin) / 1_000_000)
                 start.boundingBox // populate the lazy bounds before sharing
@@ -274,7 +280,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     fun prepareStarts(chunk: ChunkAccess): CompletableFuture<List<StructureStart>> {
         val pos = chunk.pos
         val existing = chunk.allStarts.values.filter { it.isValid }.map { it.structure }.toSet()
-        return cache.scope.future {
+        return cache.scope.future(queries) {
             groups.mapNotNull { group ->
                 if (group.set.structures().any { it.structure().value() in existing }) return@mapNotNull null
                 if (!group.placement.isStructureChunk(state, pos.x, pos.z) && !storage.exists(group.id, pos))
@@ -289,7 +295,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     fun prepareView(chunk: ChunkAccess) = view(chunk.pos, discover = true)
     fun restoreView(chunk: ChunkAccess) = view(chunk.pos, discover = false)
 
-    private fun view(target: ChunkPos, discover: Boolean): CompletableFuture<List<StructureStart>> = cache.scope.future {
+    private fun view(target: ChunkPos, discover: Boolean): CompletableFuture<List<StructureStart>> = cache.scope.future(queries) {
         val snapshot = catalog
         val candidates = linkedSetOf<Key>()
         for (origin in storage.at(target)) {
