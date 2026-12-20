@@ -10,6 +10,8 @@ import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.dimension.DimensionType
 import net.minecraft.world.level.levelgen.structure.StructureStart
+import net.minecraft.core.BlockPos
+import net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece
 import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext
 import net.minecraft.world.level.storage.LevelResource
 import java.nio.file.Files
@@ -24,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 /** Only layouts consumed by world generation are durable. Predictions and misses are session-local. */
 internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope) {
+    private val log = org.slf4j.LoggerFactory.getLogger("async_structure_placer")
     private val context = StructurePieceSerializationContext.fromLevel(level)
     private val root = DimensionType.getStorageFolder(level.dimension(), level.server.getWorldPath(LevelResource.ROOT))
         .resolve("async_structure_placer/v2")
@@ -56,11 +59,20 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
         val result = Index()
         if (Files.isDirectory(root)) Files.list(root).use { dirs ->
             dirs.filter { Files.isRegularFile(it.resolve("set.txt")) }.forEach { dir ->
-                val id = ResourceLocation.parse(Files.readString(dir.resolve("set.txt")))
+                val id = try {
+                    ResourceLocation.parse(Files.readString(dir.resolve("set.txt")))
+                } catch (error: Exception) {
+                    log.warn("[ASP] Skipping unreadable layout directory {}", dir, error)
+                    return@forEach
+                }
                 Files.newDirectoryStream(dir, "*.nbt").use { files ->
                     for (file in files) {
-                        val n = file.fileName.toString().removeSuffix(".nbt").split('.').map(String::toInt)
-                        require(n.size == 6) { "Malformed layout path: $file" }
+                        val n = file.fileName.toString().removeSuffix(".nbt").split('.').map { it.toIntOrNull() }
+                            .let { values -> if (values.any { it == null }) emptyList() else values.filterNotNull() }
+                        if (n.size != 6 || n[4].toLong() - n[2] !in 0L..4096L || n[5].toLong() - n[3] !in 0L..4096L) {
+                            log.warn("[ASP] Skipping malformed layout path {}", file)
+                            continue
+                        }
                         val origin = Origin(id, ChunkPos(n[0], n[1]))
                         result.add(Entry(origin, n[2], n[3], n[4], n[5]), file)
                     }
@@ -75,8 +87,28 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
 
     suspend fun load(id: ResourceLocation, pos: ChunkPos): StructureStart? {
         val path = index.await().paths[Origin(id, pos)] ?: return null
-        val tag = withContext(Dispatchers.IO) { NbtIo.readCompressed(path, NbtAccounter.unlimitedHeap()) }
-        return checkNotNull(StructureStart.loadStaticStart(context, tag, level.seed)) { "Invalid layout $path" }
+        return try {
+            val tag = withContext(Dispatchers.IO) { NbtIo.readCompressed(path, NbtAccounter.unlimitedHeap()) }
+            val start = requireNotNull(StructureStart.loadStaticStart(context, tag, level.seed))
+            val children = tag.getList("Children", 10)
+            require(start.isValid && start.chunkPos == pos && start.pieces.size == children.size)
+            // Vanilla reconstructs pool bounds from the template, losing the expansion hack’s extra height.
+            for ((i, piece) in start.pieces.withIndex()) {
+                if (piece !is PoolElementStructurePiece) continue
+                val bb = children.getCompound(i).getIntArray("BB")
+                require(bb.size == 6)
+                val box = piece.boundingBox
+                require(box.minX() == bb[0] && box.minY() == bb[1] && box.minZ() == bb[2] &&
+                    box.maxX() == bb[3] && box.maxY() <= bb[4] && box.maxZ() == bb[5])
+                if (box.maxY() < bb[4]) box.encapsulate(BlockPos(bb[3], bb[4], bb[5]))
+            }
+            start
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            log.warn("[ASP] Skipping unreadable saved layout {}", path, error)
+            StructureStart.INVALID_START
+        }
     }
 
     private val locks = Array(32) { Mutex() }
