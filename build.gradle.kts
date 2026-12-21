@@ -64,6 +64,13 @@ val smoke by sourceSets.creating {
     runtimeClasspath += fabricMain.output + fabricMain.runtimeClasspath
 }
 
+val smokeQueueAgent by tasks.registering(Jar::class) {
+    from(smoke.output) { include("test/QueueAgent*.class") }
+    archiveClassifier.set("smoke-queue-agent")
+    destinationDirectory.set(layout.buildDirectory.dir("smoke-agent"))
+    manifest.attributes["Premain-Class"] = "test.QueueAgent"
+}
+
 tasks.register<JavaExec>("worldgenSmoke") {
     dependsOn(smoke.classesTaskName)
     classpath = smoke.runtimeClasspath
@@ -74,6 +81,45 @@ tasks.register<JavaExec>("worldgenSmoke") {
     workingDir = layout.buildDirectory.dir("smoke-world").get().asFile
     systemProperty("fabric.development", true)
     systemProperty("java.awt.headless", true)
+    providers.gradleProperty("route").orNull?.let {
+        require(it in setOf("on", "off", "long", "turn", "return"))
+        systemProperty("asp.route", it)
+        systemProperty("asp.routeOff", providers.gradleProperty("routeOff").isPresent)
+        systemProperty("asp.predictOnJoin", providers.gradleProperty("predictOnJoin").isPresent)
+        require(!providers.gradleProperty("joinNear").isPresent && !providers.gradleProperty("joinBudget").isPresent) {
+            "First-join filters are archived. See docs/experiments/join-filter.md"
+        }
+        systemProperty("asp.routeStart", providers.gradleProperty("routeStart").orElse("4096").get())
+        systemProperty("asp.holdTicks", providers.gradleProperty("holdTicks").orElse("0").get())
+        systemProperty("asp.routeStages", providers.gradleProperty("routeStages").isPresent)
+        if (providers.gradleProperty("routeCost").isPresent) {
+            systemProperty("asp.routeCost", true)
+            jvmArgs("-XX:FlightRecorderOptions=stackdepth=256")
+        }
+        providers.gradleProperty("entityTrace").orNull?.let { trace ->
+            require(trace.matches(Regex("[a-zA-Z0-9_-]+")))
+            systemProperty("asp.entityTrace", layout.buildDirectory.file("$trace.jfr").get().asFile.absolutePath)
+            val worlds = providers.gradleProperty("entityWorlds").orElse("1").get().toInt()
+            require(worlds > 0)
+            systemProperty("asp.entityWorlds", worlds)
+        }
+        if (providers.gradleProperty("testC2me").isPresent && providers.gradleProperty("routeStages").isPresent) {
+            dependsOn(smokeQueueAgent)
+            jvmArgs("-javaagent:${smokeQueueAgent.get().archiveFile.get().asFile.absolutePath}")
+        }
+        systemProperty("asp.keepPredictions", providers.gradleProperty("keepPredictions").isPresent)
+        systemProperty("asp.pauseTicks", providers.gradleProperty("pauseTicks").orElse("0").get())
+        maxHeapSize = "6g"
+        if (providers.gradleProperty("normalTerrain").isPresent) {
+            systemProperty("asp.noiseRoute", true)
+            maxHeapSize = "10g"
+        }
+    }
+    providers.gradleProperty("expiryTrial").orNull?.let {
+        require(it == "normal" || it == "reverse")
+        systemProperty("asp.expiryTrial", it)
+        maxHeapSize = "10g"
+    }
     doFirst {
         workingDir.mkdirs()
         // Fabric scans java.class.path directly and cannot see Gradle’s manifest-only classpath JAR.

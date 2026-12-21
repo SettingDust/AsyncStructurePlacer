@@ -34,7 +34,7 @@ internal data class StructureProfile(
     val radius = Math.ceilDiv(maxOf(root.extent, root.offset + distance) + margin, 16)
 
     companion object {
-        fun analyze(level: ServerLevel, structure: Structure, range: JigsawRange): StructureProfile {
+        fun analyze(level: ServerLevel, structure: Structure, range: JigsawStructureAccess): StructureProfile {
             val registry = level.registryAccess().registryOrThrow(Registries.TEMPLATE_POOL)
             val pools = mutableSetOf(range.aspPool().value())
             // The root can be remapped by a random alias. Include every possible target.
@@ -65,4 +65,9 @@ internal data class StructureProfile(
             return StructureProfile(range.aspDepth(), range.aspDistance(), bounds, margin, estimated)
         }
     }
+}
+
+internal fun Structure.jigsawProfile(level: ServerLevel): StructureProfile? {
+    val access = this as? JigsawStructureAccess ?: return null
+    return StructureProfile.analyze(level, this, access)
 }

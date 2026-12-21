@@ -1,1 +1,7 @@
-{"required":true,"package":"test.mixin","compatibilityLevel":"JAVA_21","mixins":["EnableStructures","DelayView"]}
+{
+  "required": true,
+  "package": "test.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "plugin": "test.SmokeMixins",
+  "mixins": ["EnableStructures"]
+}

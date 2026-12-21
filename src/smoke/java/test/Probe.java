@@ -75,20 +75,24 @@ public class Probe implements PreLaunchEntrypoint {
         var cache = new PlanCache<String, Integer>(
                 kotlinx.coroutines.ExecutorsKt.from((java.util.concurrent.Executor) near::add),
                 kotlinx.coroutines.ExecutorsKt.from((java.util.concurrent.Executor) far::add), 4);
-        var predictions = new Predictions<String, Integer>(cache, (key, c) -> 42,
+        var controls = new java.util.ArrayDeque<Runnable>();
+        var predictions = new Predictions<String>(cache,
+                kotlinx.coroutines.ExecutorsKt.from((java.util.concurrent.Executor) controls::add),
                 key -> cache.request(key, false, c -> 42), (key, error) -> { throw new AssertionError(error); });
-        predictions.update(() -> java.util.Map.of("check", false));
+        predictions.update(() -> java.util.Set.of("check"));
+        while (!controls.isEmpty()) controls.remove().run();
         while (!far.isEmpty()) far.remove().run();
-        if (!predictions.prepared("check") || !near.isEmpty()) throw new AssertionError("check used demand dispatcher");
+        if (!cache.ready("check") || !near.isEmpty()) throw new AssertionError("prediction used demand dispatcher");
         var p = cache.request("p", false, c -> 42);
         var a = cache.request("a", c -> 1);
         var b = cache.request("b", c -> 2);
-        if (cache.request("p", c -> 0) != p || near.size() != 2 || far.size() != 1)
+        if (cache.claim("missing") != null || cache.claim("p") != p || near.size() != 2 || far.size() != 1)
             throw new AssertionError("promotion rescheduled prediction");
         while (!near.isEmpty()) near.remove().run();
         if (!a.isCompleted() || !b.isCompleted() || p.isCompleted()) throw new AssertionError("dispatch isolation");
         cache.close();
         predictions.close();
+        while (!controls.isEmpty()) controls.remove().run();
         while (!far.isEmpty()) far.remove().run();
         if (!p.isCancelled()) throw new AssertionError("prediction outlived level");
         System.out.println("ASP_DISPATCH_OK");
@@ -98,55 +102,105 @@ public class Probe implements PreLaunchEntrypoint {
         var queue = new java.util.ArrayDeque<Runnable>();
         var dispatcher = kotlinx.coroutines.ExecutorsKt.from((java.util.concurrent.Executor) queue::add);
         var cache = new PlanCache<String, Integer>(dispatcher, dispatcher, 4);
-        var checks = new java.util.ArrayList<String>();
         var errors = new java.util.ArrayList<Exception>();
-        var predictions = new Predictions<String, Integer>(cache,
-                (key, continuation) -> { checks.add(key); return 42; },
-                key -> cache.request(key, false, continuation -> 99),
+        var controls = new java.util.ArrayDeque<Runnable>();
+        var coordinator = kotlinx.coroutines.ExecutorsKt.from((java.util.concurrent.Executor) controls::add);
+        Runnable refresh = () -> { while (!controls.isEmpty()) controls.remove().run(); };
+        Runnable drain = () -> {
+            do {
+                refresh.run();
+                if (!queue.isEmpty()) queue.remove().run();
+            } while (!queue.isEmpty() || !controls.isEmpty());
+        };
+        var predictions = new Predictions<String>(cache, coordinator, key -> cache.request(key, false, c -> 42),
                 (key, error) -> { errors.add(error); return kotlin.Unit.INSTANCE; });
-        predictions.update(() -> java.util.Map.of("obsolete", false));
-        predictions.update(() -> java.util.Map.of("far", false));
-        queue.remove().run(); // enqueue the check without executing it
-        var required = cache.request("far", continuation -> predictions.take("far", continuation));
-        var duplicate = cache.request("far", continuation -> 0);
+        // Cancellation detaches cache keys immediately, but the queued jobs still own both permits.
+        predictions.update(() -> new java.util.LinkedHashSet<>(List.of("away1", "away2")));
+        refresh.run();
+        predictions.update(key -> false, () -> java.util.Set.of("away1"));
+        refresh.run();
+        if (queue.size() != 2 || cache.contains("away1") || cache.contains("away2"))
+            throw new AssertionError("expired predictions released permits before completion");
+        queue.removeLast().run();
+        refresh.run();
+        if (queue.size() != 2 || !cache.contains("away1") || cache.ready("away1"))
+            throw new AssertionError("one completion must allow a replacement");
+        drain.run();
+        if (!cache.ready("away1") || cache.contains("away2") || !errors.isEmpty())
+            throw new AssertionError("late cancellation affected replacement");
+        System.out.println("ASP_EXPIRY_PERMITS_OK");
+
+        predictions.update(() -> java.util.Set.of("obsolete"));
+        predictions.update(() -> new java.util.LinkedHashSet<>(List.of("slow", "fast", "next", "old")));
+        refresh.run();
+        if (!cache.contains("slow") || !cache.contains("fast") || cache.contains("next") || cache.contains("obsolete"))
+            throw new AssertionError("prediction budget");
+        queue.removeLast().run(); // Finish fast while slow remains queued.
+        refresh.run();
+        if (!cache.ready("fast") || !cache.contains("next") || cache.ready("slow"))
+            throw new AssertionError("blocked by first prediction");
+        var ranked = new java.util.ArrayList<String>();
+        predictions.update(() -> { ranked.add("moved"); return java.util.Set.of("replaced"); });
+        refresh.run();
+        predictions.update(() -> { ranked.add("latest"); return java.util.Set.of("freshTarget"); });
+        refresh.run();
+        if (!ranked.equals(List.of("moved", "latest")) || queue.size() != 2 || cache.contains("freshTarget"))
+            throw new AssertionError("ranking blocked by busy workers");
+        var required = cache.request("slow", c -> 0);
         var result = cache.<Integer>collect(List.of(required), List::getFirst);
-        while (!queue.isEmpty()) queue.remove().run();
-        if (duplicate != required || result.getNow(0) != 42 || !checks.equals(List.of("far")))
-            throw new AssertionError("prediction handoff " + checks);
-        predictions.update(() -> java.util.Map.of("near", true, "far", false));
-        while (!queue.isEmpty()) queue.remove().run();
-        if (!cache.contains("near") || checks.size() != 1 || !errors.isEmpty())
-            throw new AssertionError("nearby promotion " + errors);
+        drain.run();
+        if (result.getNow(0) != 42 || cache.contains("old") || cache.contains("replaced")
+                || !cache.ready("freshTarget") || !errors.isEmpty())
+            throw new AssertionError("prediction handoff " + errors);
         // Drive the prediction loop ahead of the queued plans to make admission deterministic.
         var hit = cache.request("hit", false, continuation -> 7);
         if (cache.request("hit", continuation -> 0) != hit) throw new AssertionError("promotion replaced plan");
         var miss = cache.request("miss", continuation -> { throw new IllegalStateException(); });
-        predictions.update(() -> java.util.Map.of("stale", true));
-        queue.removeLast().run();
+        predictions.update(() -> java.util.Set.of("stale"));
+        refresh.run();
         if (cache.contains("stale")) throw new AssertionError("prediction admitted during demand");
-        predictions.update(() -> java.util.Map.of("fresh", true));
-        queue.removeLast().run(); // fail the miss while the promoted plan remains pending
-        if (!miss.isCancelled() || queue.size() != 1) throw new AssertionError("released promoted demand early");
-        while (!queue.isEmpty()) queue.remove().run();
+        predictions.update(() -> new java.util.LinkedHashSet<>(List.of("fresh", "second")));
+        refresh.run();
+        queue.removeLast().run(); // Fail one demand, leaving the promoted prediction pending.
+        refresh.run();
+        if (!miss.isCancelled() || hit.isCompleted() || !cache.contains("fresh") || cache.contains("second"))
+            throw new AssertionError("promotion must count once");
+        drain.run();
         if (!hit.isCompleted() || cache.contains("stale") || !cache.ready("fresh"))
             throw new AssertionError("stale prediction or failed wakeup");
         System.out.println("ASP_ADMISSION_OK");
         cache.request("load0", continuation -> 0);
-        predictions.update(() -> java.util.Map.of("background", true));
-        queue.removeLast().run(); // the prediction loop reaches the demand gate
+        cache.request("load1", continuation -> 0);
+        predictions.update(() -> java.util.Set.of("background"));
+        refresh.run();
         for (int i = 1; i <= 128; i++) {
-            cache.request("load" + i, continuation -> 0);
-            queue.remove().run(); // finish one, always leave its successor pending
-            if (queue.size() != 1 || cache.contains("background")) throw new AssertionError("early admission " + i);
+            cache.request("load" + (i + 1), continuation -> 0);
+            queue.remove().run(); // Always leave two real demands outstanding.
+            refresh.run();
+            if (queue.size() != 2 || cache.contains("background")) throw new AssertionError("early admission " + i);
         }
-        while (!queue.isEmpty()) queue.remove().run();
+        queue.remove().run();
+        refresh.run();
+        if (!cache.contains("background") || cache.ready("background") || queue.size() != 2)
+            throw new AssertionError("unused capacity during single demand");
+        drain.run();
         if (!cache.ready("background")) throw new AssertionError("prediction did not recover");
         System.out.println("ASP_CONTINUOUS_OK handoffs=128");
-        predictions.update(() -> java.util.Map.of("closed", false));
+        var expired = cache.request("expired", false, c -> { throw new AssertionError("expired ran"); });
+        var promoted = cache.request("promoted", false, c -> 17);
+        if (cache.claim("promoted") != promoted) throw new AssertionError("claim");
+        cache.cancelPredictionsOutside(key -> false);
+        if (!expired.isCancelled() || cache.claim("expired") != null || promoted.isCancelled())
+            throw new AssertionError("expiration changed ownership");
+        var replacement = cache.request("expired", c -> 19);
+        while (!queue.isEmpty()) queue.remove().run();
+        if (cache.claim("expired") != replacement || cache.claim("promoted") != promoted)
+            throw new AssertionError("late cleanup removed active task");
+        predictions.update(() -> java.util.Set.of("closed"));
         cache.close();
         predictions.close();
-        while (!queue.isEmpty()) queue.remove().run();
-        if (checks.size() != 1) throw new AssertionError("prediction ran after close");
+        drain.run();
+        if (cache.contains("closed")) throw new AssertionError("prediction ran after close");
     }
 
     private static void verifyProfiles() {
@@ -184,6 +238,11 @@ public class Probe implements PreLaunchEntrypoint {
         verifyDispatch();
         verifyPredictions();
         verifyProfiles();
+        int worlds = Integer.getInteger("asp.entityWorlds", Route.NOISE ? 2 : 1);
+        for (int round = 1; round <= worlds; round++) runWorld(round, worlds);
+    }
+
+    private static void runWorld(int round, int worlds) {
         try {
             var directory = Files.createTempDirectory(Path.of("."), "test-");
             try (var access = LevelStorageSource.createDefault(directory).createAccess("world")) {
@@ -203,12 +262,24 @@ public class Probe implements PreLaunchEntrypoint {
                         {"structures":[{"structure":"minecraft:small","weight":1}],
                          "placement":{"type":"minecraft:random_spread","spacing":128,"separation":8,"salt":745}}
                         """);
+                if (Route.ENABLED) Files.writeString(smallSet, Files.readString(smallSet).replace("128", "16"));
+                if (ExpiryTrial.ENABLED || Route.NOISE) Files.writeString(structure, Files.readString(structure)
+                        .replace("256", "512").replace("24", "48"));
                 var dummy = new TestFunction("asp", "asp", "empty", 60, 0L, true, h -> h.succeed());
                 try (var server = GameTestServer.create(Thread.currentThread(), access,
                         ServerPacksSource.createPackRepository(access), List.of(dummy), new BlockPos(0, 80, 0))) {
                     server.initServer();
                     var level = server.overworld();
+                    if (ExpiryTrial.ENABLED) {
+                        ExpiryTrial.run(level);
+                        return;
+                    }
                     LimitChecks.verify(level);
+                    if (Route.ENABLED) {
+                        System.out.printf("ASP_WORLD round=%d seed=%d dir=%s%n", round, level.getSeed(), directory);
+                        Route.run(level, round, worlds);
+                        return;
+                    }
                     var state = level.getChunkSource().getGeneratorState();
                     var small = state.possibleStructureSets().stream().filter(s ->
                             s.unwrapKey().orElseThrow().location().getPath().equals("strongholds")).findFirst().orElseThrow().value();
@@ -221,30 +292,32 @@ public class Probe implements PreLaunchEntrypoint {
                     var vanilla = level.getChunk(smallPos.x, smallPos.z, ChunkStatus.STRUCTURE_STARTS).getStartForStructure(local);
                     if (vanilla == null || !vanilla.isValid()) throw new AssertionError("missing vanilla start");
                     System.out.println("ASP_VANILLA_OK " + smallPos);
+                    PredictionChecks.verifyLocal(level, small, local);
                     var villages = state.possibleStructureSets().stream().filter(s ->
                             s.unwrapKey().orElseThrow().location().getPath().equals("villages")).findFirst().orElseThrow();
                     var placement = (RandomSpreadStructurePlacement) villages.value().placement();
                     System.out.println("ASP_GENERATE " + server.getWorldData().worldGenOptions().generateStructures());
                     for (var e : villages.value().structures()) {
-                        var range = (JigsawRange) e.structure().value();
+                        var range = (JigsawStructureAccess) e.structure().value();
                         if (e.structure().unwrapKey().orElseThrow().location().getPath().equals("village_plains")) {
                             var profile = StructureProfile.Companion.analyze(level, e.structure().value(), range);
                             if (profile.getDepth() != 24 || profile.getDistance() != 256 || profile.getMargin() != 12
                                     || profile.getRoot().getExtent() <= 0 || profile.getRadius() <= 16)
                                 throw new AssertionError("datapack profile " + profile);
                         }
-                        System.out.println("ASP_RANGE " + e.structure().unwrapKey() + " " + ((JigsawRange) e.structure().value()).aspDistance());
+                        System.out.println("ASP_RANGE " + e.structure().unwrapKey() + " " + ((JigsawStructureAccess) e.structure().value()).aspDistance());
                     }
                     PredictionChecks.verify(level, villages.unwrapKey().orElseThrow().location(), placement);
+                    CancellationChecks.verify(level, placement.getPotentialStructureChunk(level.getSeed(), 10 * placement.spacing(), 0));
                     for (int i = 10; i < 30; i++) {
                         var origin = placement.getPotentialStructureChunk(0, i * placement.spacing(), 0);
                         var target = new ChunkPos(origin.x + 10, origin.z);
                         if (i == 10) {
                             var planner = ((PlanOwner) level).aspPlans();
                             var id = villages.unwrapKey().orElseThrow().location();
-                            planner.predict(java.util.Set.of(new ChunkPos(origin.x + 48, origin.z)));
+                            planner.predict(java.util.Set.of(new ChunkPos(origin.x + 24, origin.z)));
                             long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(60);
-                            while (!planner.isPrepared(id, origin)) {
+                            while (!planner.isReady(id, origin)) {
                                 if (System.nanoTime() >= deadline) throw new AssertionError("prediction timeout");
                                 Thread.sleep(10);
                             }
@@ -259,9 +332,6 @@ public class Probe implements PreLaunchEntrypoint {
                         if (match.isEmpty()) continue;
                         var start = match.get();
                         if (i == 10) {
-                            var planner = ((PlanOwner) level).aspPlans();
-                            if (planner.isPrepared(villages.unwrapKey().orElseThrow().location(), origin))
-                                throw new AssertionError("prediction not consumed");
                             var gen = level.getChunkSource().getGenerator();
                             var village = start.getStructure();
                             var direct = village.generate(level.registryAccess(), gen, gen.getBiomeSource(),

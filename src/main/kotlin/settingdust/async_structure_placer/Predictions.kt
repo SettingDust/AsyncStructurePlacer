@@ -2,21 +2,50 @@ package settingdust.async_structure_placer
 
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Semaphore
 
-/** One speculative lane. Required requests bypass the queue and claim any running check. */
-internal class Predictions<K, V : Any>(
+/** Refresh candidates independently of admission. Only the latest snapshot can submit. */
+internal class Predictions<K>(
     private val cache: PlanCache<K, *>,
-    private val check: suspend (K) -> V?,
+    coordinator: CoroutineDispatcher,
     private val expand: (K) -> Deferred<*>,
     private val failed: (K?, Exception) -> Unit
 ) : AutoCloseable {
-    private val scope = cache.predictionScope
-    private val staged = mutableMapOf<K, Deferred<V?>>()
-    private val updates = Channel<() -> Map<K, Boolean>>(Channel.CONFLATED)
+    private val updates = Channel<() -> Set<K>>(Channel.CONFLATED)
+    private val ranked = Channel<Pair<() -> Set<K>, Set<K>>>(Channel.CONFLATED)
+    @Volatile private var latest: (() -> Set<K>)? = null
 
     init {
-        scope.launch {
+        cache.scope.launch(coordinator) {
+            // Expired keys leave the cache before their cancelled jobs finish. Keep their
+            // permits until completion so rapid movement cannot queue unbounded work.
+            val slots = Semaphore(PREDICTION_PARALLELISM)
+            for ((update, targets) in ranked) {
+                for (key in targets) {
+                    if (latest !== update) break
+                    if (cache.contains(key)) continue
+                    slots.acquire()
+                    val plan = try {
+                        cache.admitPrediction {
+                            if (latest !== update || cache.contains(key)) null else expand(key)
+                        }
+                    } catch (error: Exception) {
+                        ensureActive()
+                        failed(key, error)
+                        null
+                    }
+                    if (plan == null) slots.release()
+                    else plan.invokeOnCompletion { error ->
+                        slots.release()
+                        if (error is Exception && error !is CancellationException) failed(key, error)
+                    }
+                }
+            }
+        }
+        // Refresh even while both layout workers are busy or admission is suspended.
+        cache.scope.launch(coordinator) {
             for (update in updates) {
+                if (latest !== update) continue
                 val targets = try {
                     update()
                 } catch (error: Exception) {
@@ -24,51 +53,24 @@ internal class Predictions<K, V : Any>(
                     failed(null, error)
                     continue
                 }
-                synchronized(staged) { staged.keys.retainAll(targets.keys) }
-                for ((key, nearby) in targets) {
-                    ensureActive()
-                    if (latest !== update) break
-                    try {
-                        val work = cache.admitPrediction {
-                            if (latest !== update || cache.contains(key)) null
-                            else if (nearby) expand(key)
-                            else synchronized(staged) {
-                                staged.getOrPut(key) { scope.async { check(key) } }
-                            }
-                        }
-                        work?.await()
-                    } catch (error: Exception) {
-                        ensureActive()
-                        synchronized(staged) { staged.remove(key) }
-                        failed(key, error)
-                    }
-                }
+                if (latest === update) ranked.trySend(update to targets)
             }
         }
     }
 
-    @Volatile private var latest: (() -> Map<K, Boolean>)? = null
+    fun update(targets: () -> Set<K>) = update({ true }, targets)
 
-    fun update(targets: () -> Map<K, Boolean>) {
+    fun update(keep: (K) -> Boolean, targets: () -> Set<K>) {
+        // Invalidate queued submissions before taking the admission lock. Both workers
+        // can be busy in synchronous Jigsaw code when the player moves away.
         latest = targets
+        cache.cancelPredictionsOutside(keep)
         updates.trySend(targets)
     }
 
-    fun prepared(key: K) = synchronized(staged) { staged[key]?.isCompleted == true }
-
-    suspend fun take(key: K): V? {
-        val task = synchronized(staged) { staged.remove(key) } ?: return null
-        return try {
-            task.await()
-        } catch (_: Exception) {
-            currentCoroutineContext().ensureActive()
-            null // A speculative failure must not prevent an ordinary request.
-        }
-    }
-
     override fun close() {
-        updates.cancel()
         latest = null
-        synchronized(staged) { staged.clear() }
+        updates.cancel()
+        ranked.cancel()
     }
 }

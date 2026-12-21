@@ -4,6 +4,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.future.future
 import java.util.concurrent.CompletableFuture
 
+internal const val PREDICTION_PARALLELISM = 2
+
 /** A cancelled chunk must not cancel the plan shared with other chunks. */
 internal class PlanCache<K, V>(
     dispatcher: CoroutineDispatcher,
@@ -12,11 +14,11 @@ internal class PlanCache<K, V>(
 ) : AutoCloseable {
     val scope = CoroutineScope(SupervisorJob() + dispatcher)
     // Both dispatchers share the level Job. Promotion keeps the original task and dispatcher.
-    val predictionScope = scope + predictionDispatcher
+    private val predictionScope = scope + predictionDispatcher
     private val pending = mutableMapOf<K, Deferred<V>>()
     private val ready = LinkedHashMap<K, Deferred<V>>(16, 0.75f, true)
     private val required = mutableSetOf<Deferred<V>>()
-    private var idle: CompletableDeferred<Unit>? = null
+    private var capacityAvailable: CompletableDeferred<Unit>? = null
 
     @Synchronized
     fun contains(key: K) = key in pending || key in ready
@@ -26,13 +28,32 @@ internal class PlanCache<K, V>(
 
     fun request(key: K, compute: suspend () -> V): Deferred<V> = request(key, true, compute)
 
+    /** Promote a prediction without starting a computation on a cache miss. */
+    @Synchronized
+    fun claim(key: K): Deferred<V>? = existing(key, true)
+
+    // Promotion and expiration must agree on which side owns the task. Cancellation can
+    // synchronously run completion handlers, so never cancel while iterating pending.
+    @Synchronized
+    fun cancelPredictionsOutside(keep: (K) -> Boolean) {
+        val stale = pending.filter { (key, task) -> task !in required && !keep(key) }
+        for ((key, task) in stale) {
+            if (task in required) continue // A previous cancellation callback may have promoted it.
+            task.cancel()
+            if (task.isCancelled) pending.remove(key, task)
+        }
+    }
+
+    private fun existing(key: K, demand: Boolean): Deferred<V>? {
+        ready[key]?.let { return it }
+        val task = pending[key]?.takeUnless { it.isCancelled } ?: return null
+        if (demand) required.add(task)
+        return task
+    }
+
     @Synchronized
     fun request(key: K, demand: Boolean, compute: suspend () -> V): Deferred<V> {
-        ready[key]?.let { return it }
-        pending[key]?.takeUnless { it.isCancelled }?.let {
-            if (demand) required.add(it)
-            return it
-        }
+        existing(key, demand)?.let { return it }
         val owner = if (demand) scope else predictionScope
         val plan = owner.async { compute() }
         if (demand) required.add(plan)
@@ -43,20 +64,27 @@ internal class PlanCache<K, V>(
                     ready[key] = plan
                     if (ready.size > capacity) ready.remove(ready.keys.first())
                 }
-                if (required.remove(plan) && required.isEmpty()) idle.also { idle = null } else null
+                required.remove(plan)
+                if (canAdmitPrediction()) {
+                    capacityAvailable.also { capacityAvailable = null }
+                } else null
             }
             wake?.complete(Unit)
         }
         return plan
     }
 
-    // Only the serial prediction loop submits here. Admission and promotion share one lock.
+    private fun canAdmitPrediction() = pending.size < PREDICTION_PARALLELISM
+
+    // Admission and promotion share one lock.
     suspend fun admitPrediction(submit: () -> Deferred<*>?): Deferred<*>? {
         while (true) {
             val wait = synchronized(this) {
                 if (!scope.isActive) return null
-                if (required.isEmpty()) return submit()
-                idle ?: CompletableDeferred<Unit>().also { idle = it }
+                // Count each unfinished plan once, even after promotion. Demand bypasses
+                // this gate and never preempts a shared computation already in flight.
+                if (canAdmitPrediction()) return submit()
+                capacityAvailable ?: CompletableDeferred<Unit>().also { capacityAvailable = it }
             }
             wait.await()
         }
@@ -72,13 +100,5 @@ internal class PlanCache<K, V>(
     override fun close() {
         scope.cancel()
         synchronized(this) { ready.clear() }
-    }
-}
-
-internal inline fun cells(x: Int, z: Int, radius: Int, spacing: Int, visit: (Int, Int) -> Unit) {
-    for (cx in Math.floorDiv(x - radius, spacing)..Math.floorDiv(x + radius, spacing)) {
-        for (cz in Math.floorDiv(z - radius, spacing)..Math.floorDiv(z + radius, spacing)) {
-            visit(cx * spacing, cz * spacing)
-        }
     }
 }

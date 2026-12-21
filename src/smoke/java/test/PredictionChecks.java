@@ -20,58 +20,82 @@ final class PredictionChecks {
         }
     }
 
+    static void verifyLocal(ServerLevel level, net.minecraft.world.level.levelgen.structure.StructureSet small,
+                            net.minecraft.world.level.levelgen.structure.Structure local) throws Exception {
+        var placement = (RandomSpreadStructurePlacement) small.placement();
+        var pos = placement.getPotentialStructureChunk(level.getSeed(), -2048, 0);
+        var planner = ((settingdust.async_structure_placer.PlanOwner) level).aspPlans();
+        var id = ResourceLocation.withDefaultNamespace("strongholds");
+        var baseline = layouts(level);
+        planner.predict(Set.of(new ChunkPos(pos.x + 40, pos.z)));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
+        while (!planner.isReady(id, pos)) {
+            if (System.nanoTime() >= deadline) throw new AssertionError("local prediction timeout");
+            Thread.sleep(10);
+        }
+        planner.predict(Set.of());
+        if (level.getChunkSource().getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS, false) != null)
+            throw new AssertionError("prediction loaded local origin");
+        var blank = level.getChunk(pos.x, pos.z, ChunkStatus.EMPTY);
+        var predicted = planner.prepareStarts(blank).join().stream()
+                .filter(s -> s.isValid() && s.getStructure() == local).findFirst().orElseThrow();
+        var actual = level.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS).getStartForStructure(local);
+        if (actual != predicted) throw new AssertionError("local prediction regenerated");
+        if (!layouts(level).equals(baseline)) throw new AssertionError("local layout persisted");
+        System.out.println("ASP_LOCAL_REUSE_OK distance=40 origin=" + pos);
+    }
+
     static void verify(ServerLevel level, ResourceLocation id, RandomSpreadStructurePlacement placement) throws Exception {
-        var players = new LinkedHashMap<ChunkPos, Integer>();
+        var players = new LinkedHashSet<ChunkPos>();
         var baseline = layouts(level); // Server initialization may already have committed spawn layouts.
         try (var planner = new WorldPlans(level)) {
             // Time the real selection path without layout work or a server tick in the sample.
-            var select = WorldPlans.class.getDeclaredMethod("targets", Map.class);
+            var select = WorldPlans.class.getDeclaredMethod("targets", Set.class);
             select.setAccessible(true);
             for (int count : new int[]{1, 4, 16, 64}) {
                 while (players.size() < count) {
                     int i = players.size();
                     var pos = placement.getPotentialStructureChunk(level.getSeed(), (100 + 10 * i) * placement.spacing(), 0);
-                    players.put(pos, 1 + i % 8);
+                    players.add(pos);
                 }
                 var times = new long[100];
                 int selected = 0;
                 for (int i = -10; i < times.length; i++) {
                     long begin = System.nanoTime();
-                    var queue = (Map<?, ?>) select.invoke(planner, players);
+                    var queue = (Set<?>) select.invoke(planner, players);
                     if (i >= 0) times[i] = System.nanoTime() - begin;
                     selected = queue.size();
                     if (selected > 64 || selected < count) throw new AssertionError("budget: " + selected);
                     if (i == 0) {
                         var first = new HashSet<ChunkPos>();
-                        for (var key : queue.keySet()) {
+                        for (var key : queue) {
                             var get = key.getClass().getDeclaredMethod("getPos");
                             get.setAccessible(true);
                             first.add((ChunkPos) get.invoke(key));
                             if (first.size() == count) break;
                         }
-                        if (!first.equals(players.keySet())) throw new AssertionError("unfair first round: " + first);
+                        if (!first.equals(players)) throw new AssertionError("unfair first round: " + first);
                     }
                 }
                 Arrays.sort(times);
                 System.out.printf(Locale.ROOT, "ASP_SCHEDULE players=%d targets=%d medianUs=%.1f p95Us=%.1f%n",
                         count, selected, times[49] / 1000., times[94] / 1000.);
             }
-            var nearby = new LinkedHashMap<ChunkPos, Integer>();
-            players.keySet().stream().limit(4).forEach(p -> nearby.put(p, players.get(p)));
-            var first = nearby.keySet().iterator().next();
-            nearby.put(new ChunkPos(first.x + 1, first.z), 8);
-            var selected = (Map<?, ?>) select.invoke(planner, nearby);
+            var nearby = new LinkedHashSet<>(players.stream().limit(4).toList());
+            var first = nearby.iterator().next();
+            nearby.add(new ChunkPos(first.x + 1, first.z));
+            var selected = (Set<?>) select.invoke(planner, nearby);
             if (selected.size() > 64) throw new AssertionError("overlap budget");
             nearby.remove(new ChunkPos(first.x + 1, first.z));
             long begin = System.nanoTime();
             planner.predict(nearby);
-            while (!nearby.keySet().stream().allMatch(pos -> planner.isReady(id, pos))) {
+            while (!nearby.stream().allMatch(pos -> planner.isReady(id, pos))) {
                 if (System.nanoTime() - begin > TimeUnit.SECONDS.toNanos(60)) throw new AssertionError("four layouts timeout");
                 Thread.sleep(5);
             }
             long elapsed = System.nanoTime() - begin;
             planner.invalidatePredictions();
-            for (var p : nearby.keySet()) {
+            for (var p : nearby) {
                 if (planner.isReady(id, p)) throw new AssertionError("stale prediction");
                 if (level.getChunkSource().getChunk(p.x, p.z, ChunkStatus.STRUCTURE_STARTS, false) != null)
                     throw new AssertionError("loaded origin " + p);

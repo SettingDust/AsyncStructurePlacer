@@ -8,7 +8,7 @@ import net.minecraft.resources.RegistryOps;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.levelgen.structure.BuiltinStructures;
 import net.minecraft.world.level.levelgen.structure.Structure;
-import settingdust.async_structure_placer.JigsawRange;
+import settingdust.async_structure_placer.JigsawStructureAccess;
 
 public final class LimitChecks {
     private LimitChecks() {}
@@ -40,7 +40,7 @@ public final class LimitChecks {
         String context = "size=" + size + " max_distance_from_center=" + distance;
         if (result.isSuccess() != valid) throw new AssertionError(context + ": " + result);
         if (valid) {
-            var range = (JigsawRange) result.getOrThrow();
+            var range = (JigsawStructureAccess) result.getOrThrow();
             if (range.aspDepth() != size || range.aspDistance() != distance) {
                 throw new AssertionError("Decoded values changed: " + context);
             }

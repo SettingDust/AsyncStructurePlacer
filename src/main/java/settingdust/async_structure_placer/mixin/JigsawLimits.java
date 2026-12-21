@@ -12,10 +12,10 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.injection.Constant;
 import org.spongepowered.asm.mixin.injection.ModifyConstant;
-import settingdust.async_structure_placer.JigsawRange;
+import settingdust.async_structure_placer.JigsawStructureAccess;
 
 @Mixin(JigsawStructure.class)
-abstract class JigsawLimits implements JigsawRange {
+abstract class JigsawLimits implements JigsawStructureAccess {
     private static final int ASP_MAX_DISTANCE = 2048;
 
     @Shadow @Final private int maxDistanceFromCenter;
