@@ -31,6 +31,14 @@ interface LocalView {
     fun aspStarts(): List<StructureStart>
 }
 
+/** Per-origin exclusions for vanilla createStructures, never serialized as starts. */
+interface OriginFilter {
+    fun aspBlockSets(ids: Set<ResourceLocation>)
+    fun aspBlockedSets(): Set<ResourceLocation>
+}
+
+internal data class PlanResult(val start: StructureStart, val unreadableSet: ResourceLocation? = null)
+
 class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     companion object {
         private const val PLANNING_RADIUS = 64
@@ -58,7 +66,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         val id get() = group.id
     }
 
-    private val cache = PlanCache<Key, StructureStart>(
+    private val cache = PlanCache<Key, PlanResult>(
         dispatcher = Dispatchers.Default.limitedParallelism(2),
         predictionDispatcher = Dispatchers.Default.limitedParallelism(PREDICTION_PARALLELISM),
         capacity = 256
@@ -176,7 +184,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         try {
             val saved = storage.load(group.id, pos)
             val fromDisk = saved != null
-            val start = saved ?: generate(group, pos)
+            val start = saved?.start ?: generate(group, pos)
             if ((fromDisk || group.requiresExtendedReferences) && start.isValid) {
                 // StructureStart is final until the runtime mixin adds IndexedStart.
                 @Suppress("CAST_NEVER_SUCCEEDS")
@@ -195,7 +203,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             } else {
                 rejected.incrementAndGet()
             }
-            start
+            saved ?: PlanResult(start)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -236,13 +244,13 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         val pos = chunk.pos
         val existing = chunk.allStarts.values.filter { it.isValid }.map { it.structure }.toSet()
         return cache.scope.future(queries) {
-            groups.mapNotNull { group ->
+            val results = groups.mapNotNull { group ->
                 if (group.set.structures().any { it.structure().value() in existing }) return@mapNotNull null
                 val extended = group.requiresExtendedReferences && group.placement.isStructureChunk(state, pos.x, pos.z)
                 // Saved layouts still own their origins after a datapack shrinks the set.
                 if (extended || storage.exists(group.id, pos)) {
                     async {
-                        request(group, pos).await().also { if (extended) storage.pin(group.id, it) }
+                        request(group, pos).await().also { if (extended) storage.pin(group.id, it.start) }
                     }
                 } else {
                     // A miss or failed local prediction leaves the normal vanilla attempt intact.
@@ -252,11 +260,14 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                             plan.await()
                         } catch (_: Exception) {
                             currentCoroutineContext().ensureActive()
-                            StructureStart.INVALID_START
+                            PlanResult(StructureStart.INVALID_START)
                         }
                     }
                 }
             }.awaitAll()
+            val blocked = results.mapNotNull { it.unreadableSet }
+            (chunk as OriginFilter).aspBlockSets(blocked.toSet())
+            results.map { it.start }
         }
     }
 
@@ -283,7 +294,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         }
         candidates.map { key ->
             async {
-                val start = request(key.group, key.pos).await()
+                val start = request(key.group, key.pos).await().start
                 if (!start.isValid || !start.boundingBox.intersects(
                         target.minBlockX, target.minBlockZ, target.maxBlockX, target.maxBlockZ
                     )) return@async null

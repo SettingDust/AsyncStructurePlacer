@@ -69,6 +69,52 @@ public class Probe implements PreLaunchEntrypoint {
         if (!waiting.isCancelled() || !queued.isCancelled()) throw new AssertionError("level cancellation");
     }
 
+    private static void verifyPromotionFailure() {
+        var queue = new java.util.ArrayDeque<Runnable>();
+        var dispatcher = kotlinx.coroutines.ExecutorsKt.from((java.util.concurrent.Executor) queue::add);
+        Runnable drain = () -> { while (!queue.isEmpty()) queue.remove().run(); };
+        try (var cache = new PlanCache<String, Integer>(dispatcher, dispatcher, 2)) {
+            var failure = new IllegalStateException("injected prediction failure");
+            cache.request("early", false, c -> { throw failure; });
+            drain.run();
+            if (cache.claim("early") != null) throw new AssertionError("failed prediction retained");
+            var fresh = cache.<Integer>collect(List.of(cache.request("early", c -> 7)), List::getFirst);
+            drain.run();
+            if (fresh.getNow(0) != 7) throw new AssertionError("demand failed after prediction");
+
+            var prediction = cache.request("shared", false, c -> { throw failure; });
+            var demand = cache.request("shared", c -> { throw new AssertionError("duplicate work"); });
+            if (demand != prediction || cache.claim("shared") != demand) throw new AssertionError("promotion");
+            var first = cache.collect(List.of(demand), List::getFirst);
+            var second = cache.collect(List.of(prediction), List::getFirst);
+            cache.cancelPredictionsOutside(k -> false);
+            drain.run();
+            for (var waiter : List.of(first, second)) {
+                if (!waiter.isCompletedExceptionally()) throw new AssertionError("failure lost");
+                try {
+                    waiter.join();
+                    throw new AssertionError("unexpected success");
+                } catch (java.util.concurrent.CompletionException error) {
+                    Throwable cause = error.getCause();
+                    while (cause.getCause() != null) cause = cause.getCause();
+                    if (cause != failure) throw new AssertionError("wrong failure", error);
+                }
+            }
+            if (cache.contains("shared")) throw new AssertionError("poisoned cache");
+            var retry = cache.request("shared", c -> 42);
+            if (cache.request("shared", c -> 0) != retry) throw new AssertionError("retry not shared");
+            var result = cache.<Integer>collect(List.of(retry), List::getFirst);
+            drain.run();
+            if (result.getNow(0) != 42) throw new AssertionError("retry failed");
+            var closing = cache.request("closing", false, c -> { throw new AssertionError("ran after close"); });
+            var waiting = cache.collect(List.of(cache.claim("closing")), List::getFirst);
+            cache.close();
+            drain.run();
+            if (!waiting.isCancelled() || !closing.isCancelled()) throw new AssertionError("shutdown lost");
+        }
+        System.out.println("ASP_PROMOTION_FAILURE_OK");
+    }
+
     private static void verifyDispatch() {
         var near = new java.util.ArrayDeque<Runnable>();
         var far = new java.util.ArrayDeque<Runnable>();
@@ -235,9 +281,15 @@ public class Probe implements PreLaunchEntrypoint {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         verifySharing();
+        verifyPromotionFailure();
         verifyDispatch();
         verifyPredictions();
         verifyProfiles();
+        if (RecoveryTrial.ENABLED) {
+            for (var mode : RecoveryTrial.Mode.values()) runWorld(mode.ordinal() + 1, RecoveryTrial.Mode.values().length);
+            System.out.println("ASP_RECOVERY_OK");
+            return;
+        }
         int worlds = Integer.getInteger("asp.routeWorlds",
                 Integer.getInteger("asp.entityWorlds", Route.NOISE ? 2 : 1));
         for (int round = 1; round <= worlds; round++) runWorld(round, worlds);
@@ -266,11 +318,17 @@ public class Probe implements PreLaunchEntrypoint {
                 if (Route.ENABLED) Files.writeString(smallSet, Files.readString(smallSet).replace("128", "16"));
                 if (ExpiryTrial.ENABLED || Route.NOISE) Files.writeString(structure, Files.readString(structure)
                         .replace("256", "512").replace("24", "48"));
+                if (RecoveryTrial.ENABLED) RecoveryTrial.prepare(RecoveryTrial.Mode.values()[round - 1],
+                        access.getLevelPath(net.minecraft.world.level.storage.LevelResource.ROOT), structure, smallSet);
                 var dummy = new TestFunction("asp", "asp", "empty", 60, 0L, true, h -> h.succeed());
                 try (var server = GameTestServer.create(Thread.currentThread(), access,
                         ServerPacksSource.createPackRepository(access), List.of(dummy), new BlockPos(0, 80, 0))) {
                     server.initServer();
                     var level = server.overworld();
+                    if (RecoveryTrial.ENABLED) {
+                        RecoveryTrial.verify(RecoveryTrial.Mode.values()[round - 1], level);
+                        return;
+                    }
                     if (ExpiryTrial.ENABLED) {
                         ExpiryTrial.run(level);
                         return;

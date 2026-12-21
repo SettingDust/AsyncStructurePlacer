@@ -81,6 +81,10 @@ tasks.register<JavaExec>("worldgenSmoke") {
     workingDir = layout.buildDirectory.dir("smoke-world").get().asFile
     systemProperty("fabric.development", true)
     systemProperty("java.awt.headless", true)
+    if (providers.gradleProperty("recoveryTrial").isPresent) {
+        require(!providers.gradleProperty("route").isPresent && !providers.gradleProperty("expiryTrial").isPresent)
+        systemProperty("asp.recoveryTrial", true)
+    }
     providers.gradleProperty("route").orNull?.let {
         require(it in setOf("on", "off", "long", "turn", "return"))
         systemProperty("asp.route", it)

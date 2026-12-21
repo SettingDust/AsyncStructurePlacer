@@ -7,10 +7,22 @@ import net.minecraft.world.level.chunk.ImposterProtoChunk;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 import settingdust.async_structure_placer.LocalView;
 import java.util.List;
+import java.util.Set;
+import net.minecraft.resources.ResourceLocation;
+import settingdust.async_structure_placer.OriginFilter;
 
 @Mixin(ChunkAccess.class)
-abstract class ChunkView implements LocalView {
+abstract class ChunkView implements LocalView, OriginFilter {
     @Unique private volatile List<StructureStart> asp$starts = List.of();
+    @Unique private volatile Set<ResourceLocation> asp$blocked = Set.of();
+
+    @Override public void aspBlockSets(Set<ResourceLocation> ids) {
+        asp$blocked = Set.copyOf(ids);
+    }
+
+    @Override public Set<ResourceLocation> aspBlockedSets() {
+        return asp$blocked;
+    }
 
     @Override public void aspSetStarts(List<StructureStart> starts) {
         if ((Object) this instanceof ImposterProtoChunk proxy) {

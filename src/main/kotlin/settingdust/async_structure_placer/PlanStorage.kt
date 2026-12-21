@@ -85,7 +85,8 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
     suspend fun at(pos: ChunkPos) = index.await().at(pos)
     suspend fun exists(id: ResourceLocation, pos: ChunkPos) = index.await().paths.containsKey(Origin(id, pos))
 
-    suspend fun load(id: ResourceLocation, pos: ChunkPos): StructureStart? {
+    // Only a missing file permits a fresh layout. Keep read failures distinct from generation misses.
+    suspend fun load(id: ResourceLocation, pos: ChunkPos): PlanResult? {
         val path = index.await().paths[Origin(id, pos)] ?: return null
         return try {
             val tag = withContext(Dispatchers.IO) { NbtIo.readCompressed(path, NbtAccounter.unlimitedHeap()) }
@@ -102,12 +103,13 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
                     box.maxX() == bb[3] && box.maxY() <= bb[4] && box.maxZ() == bb[5])
                 if (box.maxY() < bb[4]) box.encapsulate(BlockPos(bb[3], bb[4], bb[5]))
             }
-            start
+            PlanResult(start)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            log.warn("[ASP] Skipping unreadable saved layout {}", path, error)
-            StructureStart.INVALID_START
+            log.warn("[ASP] Skipping unreadable saved layout dimension={} set={} origin={} path={}",
+                level.dimension().location(), id, pos, path, error)
+            PlanResult(StructureStart.INVALID_START, id)
         }
     }
 

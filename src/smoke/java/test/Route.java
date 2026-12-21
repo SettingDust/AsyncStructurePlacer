@@ -167,7 +167,7 @@ public final class Route {
                 sample.radius = (int) read(read(key, "getGroup"), "getRadius");
                 sample.cost = r.costs.computeIfAbsent(p, ignored -> new Cost());
                 p.invokeOnCompletion(error -> {
-                    if (error == null) sample.finish((StructureStart) p.getCompleted());
+                    if (error == null) sample.finish(((settingdust.async_structure_placer.PlanResult) p.getCompleted()).getStart());
                     else if (error instanceof CancellationException) {
                         sample.cancelled = true;
                         sample.done = System.nanoTime();
