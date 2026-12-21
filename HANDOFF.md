@@ -55,6 +55,10 @@
 
 首次预测半径和候选预算已[归档](docs/experiments/join-filter.md)。现行路线保留立即采样、起点静止和折返停留，不再重置位置去重字段。`ASP_JOIN` 记录 hold，`ASP_EARLY` 保留任务数和 CPU 统计。
 
+路线通用 JFR 用 `worldgenSmoke -Proute=on -ProuteTrace=profile -ProuteWorlds=2 -ProuteCost`，输出 `build/profile-1.jfr`、`build/profile-2.jfr`，可用 `java src/smoke/java/test/RouteProfile.java build/profile-2.jfr` 分析。通用模式不加载实体探针。需要实体阶段时改用 `-PentityTrace=profile`，兼容 `-PentityWorlds=2`。两个录制名参数互斥，世界数参数可独立于录制使用，单世界输出无编号。默认平坦路线一轮、噪声路线两轮，旧实体录制默认一轮。
+
+check90 普通与 C2ME 默认回归通过。平坦路线普通通用录制和 C2ME 旧实体录制各两轮，均覆盖 97/97。通用录制未出现 asp.EntityPhase，旧实体录制每轮 1815 条；仅验证功能。生产静态审查待复现的边界包括损坏布局在起点与远端回退不一致、扩展预测晋升后异常向需求传播，以及自定义模板的 48 格估算可能低估实际范围。建议先用隔离世界核对损坏存档，不改调度参数。
+
 当前定位为大范围提前规划 Jigsaw 结构，同时支持超大结构。随机扩散放置且成员均为原版 JigsawStructure 的集合可提前规划。普通集合在起点生成时复用已完成或进行中的预测，未命中或预测失败交给原版。影响半径超过 8 区块时整组按需规划，扩展引用并持久化实际消费的有效布局。范围缩小后仍恢复已有存档。下文实验优先级和 [步行 JFR 对照](docs/proposals/vanilla-jigsaw-limits.md#半径-512-步行-jfr-对照) 属于历史记录。
 
 [512 高差细化对照](docs/proposals/vanilla-jigsaw-limits.md#半径-512按高差细化还是只补中心点)：原版双种子六起点，P95 ≤2 格的逐列回退需 3.59–26.39 秒，补中心点最大误差 44 格，均不接生产。下一步检查实际建筑入口和道路接缝，而非所有尝试列。

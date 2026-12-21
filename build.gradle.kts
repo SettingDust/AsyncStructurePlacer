@@ -96,12 +96,24 @@ tasks.register<JavaExec>("worldgenSmoke") {
             systemProperty("asp.routeCost", true)
             jvmArgs("-XX:FlightRecorderOptions=stackdepth=256")
         }
-        providers.gradleProperty("entityTrace").orNull?.let { trace ->
+        val entityTrace = providers.gradleProperty("entityTrace").orNull
+        val routeTrace = providers.gradleProperty("routeTrace").orNull
+        require(entityTrace == null || routeTrace == null) { "Choose entityTrace or routeTrace" }
+        (entityTrace ?: routeTrace)?.let { trace ->
             require(trace.matches(Regex("[a-zA-Z0-9_-]+")))
-            systemProperty("asp.entityTrace", layout.buildDirectory.file("$trace.jfr").get().asFile.absolutePath)
-            val worlds = providers.gradleProperty("entityWorlds").orElse("1").get().toInt()
+            val key = if (entityTrace != null) "asp.entityTrace" else "asp.routeTrace"
+            systemProperty(key, layout.buildDirectory.file("$trace.jfr").get().asFile.absolutePath)
+        }
+        val routeWorlds = providers.gradleProperty("routeWorlds").orNull?.toInt()
+        val entityWorlds = providers.gradleProperty("entityWorlds").orNull?.toInt()
+        require(routeWorlds == null || entityWorlds == null || routeWorlds == entityWorlds) {
+            "Conflicting routeWorlds and entityWorlds"
+        }
+        // Legacy entity recordings defaulted to one world even on noise terrain.
+        val worlds = routeWorlds ?: entityWorlds ?: if (entityTrace != null) 1 else null
+        if (worlds != null) {
             require(worlds > 0)
-            systemProperty("asp.entityWorlds", worlds)
+            systemProperty("asp.routeWorlds", worlds)
         }
         if (providers.gradleProperty("testC2me").isPresent && providers.gradleProperty("routeStages").isPresent) {
             dependsOn(smokeQueueAgent)

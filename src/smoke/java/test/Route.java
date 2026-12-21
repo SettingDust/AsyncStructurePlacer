@@ -216,73 +216,73 @@ public final class Route {
         source.setSimulationDistance(3);
         player.moveTo(START * 16 + 8, 90, Z * 16 + 8, 0, 0);
         var route = new Route(level);
-        EntityTimes.start(round, worlds);
-        RouteCost.start();
-        current = route;
-        level.addNewPlayer(player);
-        try {
-            route.joined = System.nanoTime();
-            if (ON_JOIN) {
-                if (OFF) throw new IllegalArgumentException("predictOnJoin requires predictions");
-                var positions = new LinkedHashSet<ChunkPos>();
-                for (var member : level.players()) positions.add(member.chunkPosition());
-                ((PlanOwner) level).aspPlans().predict(positions);
-                route.submittedJoin = System.nanoTime();
-                if (route.snapshots.size() != 1 || route.snapshots.getFirst().pos != player.chunkPosition().toLong())
-                    throw new AssertionError("missing join snapshot");
-            }
-            int finish = TRAVEL_TICKS + PAUSE + 240;
-            long stalled = 0;
-            for (int i = -HOLD; i <= finish; i++) {
-                long until = System.nanoTime() + 50_000_000;
-                tick.setInt(server, server.getTickCount() + 1);
-                int half = TRAVEL_TICKS / 2;
-                int moving = Math.clamp(i - Math.clamp(i - half, 0, PAUSE), 0, TRAVEL_TICKS);
-                double distance = moving * (double) LENGTH / TRAVEL_TICKS;
-                double second = Math.max(0, distance - LENGTH / 2.0);
-                double x = START + distance - (RETURN ? 2 : TURN ? 1 : 0) * second;
-                double z = Z + (TURN ? second : 0);
-                player.moveTo(x * 16 + 8, 90, z * 16 + 8, 0, 0);
-                long key = player.chunkPosition().toLong();
-                if (i == half + PAUSE) route.pivot = System.nanoTime();
-                if (i == TRAVEL_TICKS + PAUSE) route.arrival = System.nanoTime();
-                if (i == -HOLD || key != route.endpoint) {
-                    route.endpoint = key;
-                    route.expected.add(key);
-                    route.visits.add(new Visit(key, System.nanoTime()));
+        try (var recording = RouteRecording.start(round, worlds)) {
+            RouteCost.start();
+            current = route;
+            level.addNewPlayer(player);
+            try {
+                route.joined = System.nanoTime();
+                if (ON_JOIN) {
+                    if (OFF) throw new IllegalArgumentException("predictOnJoin requires predictions");
+                    var positions = new LinkedHashSet<ChunkPos>();
+                    for (var member : level.players()) positions.add(member.chunkPosition());
+                    ((PlanOwner) level).aspPlans().predict(positions);
+                    route.submittedJoin = System.nanoTime();
+                    if (route.snapshots.size() != 1 || route.snapshots.getFirst().pos != player.chunkPosition().toLong())
+                        throw new AssertionError("missing join snapshot");
                 }
-                source.move(player);
-                level.tick(() -> true);
-                do {
-                    if (!source.pollTask() && !server.pollTask()) LockSupport.parkNanos(250_000);
-                } while (System.nanoTime() < until);
-                if (i % 160 == 0) System.out.printf("ASP_ROUTE_TICK tick=%d features=%d%n", i, route.features.size());
-                if (NOISE && !route.features.containsKey(key)) {
-                    long start = System.nanoTime();
-                    while (!route.features.containsKey(key)) {
-                        if (System.nanoTime() - start > 600_000_000_000L)
-                            throw new AssertionError("stalled at " + player.chunkPosition());
-                        long next = System.nanoTime() + 50_000_000;
-                        tick.setInt(server, server.getTickCount() + 1);
-                        level.tick(() -> true);
-                        do {
-                            if (!source.pollTask() && !server.pollTask()) LockSupport.parkNanos(250_000);
-                        } while (System.nanoTime() < next);
+                int finish = TRAVEL_TICKS + PAUSE + 240;
+                long stalled = 0;
+                for (int i = -HOLD; i <= finish; i++) {
+                    long until = System.nanoTime() + 50_000_000;
+                    tick.setInt(server, server.getTickCount() + 1);
+                    int half = TRAVEL_TICKS / 2;
+                    int moving = Math.clamp(i - Math.clamp(i - half, 0, PAUSE), 0, TRAVEL_TICKS);
+                    double distance = moving * (double) LENGTH / TRAVEL_TICKS;
+                    double second = Math.max(0, distance - LENGTH / 2.0);
+                    double x = START + distance - (RETURN ? 2 : TURN ? 1 : 0) * second;
+                    double z = Z + (TURN ? second : 0);
+                    player.moveTo(x * 16 + 8, 90, z * 16 + 8, 0, 0);
+                    long key = player.chunkPosition().toLong();
+                    if (i == half + PAUSE) route.pivot = System.nanoTime();
+                    if (i == TRAVEL_TICKS + PAUSE) route.arrival = System.nanoTime();
+                    if (i == -HOLD || key != route.endpoint) {
+                        route.endpoint = key;
+                        route.expected.add(key);
+                        route.visits.add(new Visit(key, System.nanoTime()));
                     }
-                    long elapsed = System.nanoTime() - start;
-                    stalled += elapsed;
-                    System.out.printf(Locale.ROOT, "ASP_STOP tick=%d ms=%.3f%n", i, elapsed / 1e6);
+                    source.move(player);
+                    level.tick(() -> true);
+                    do {
+                        if (!source.pollTask() && !server.pollTask()) LockSupport.parkNanos(250_000);
+                    } while (System.nanoTime() < until);
+                    if (i % 160 == 0) System.out.printf("ASP_ROUTE_TICK tick=%d features=%d%n", i, route.features.size());
+                    if (NOISE && !route.features.containsKey(key)) {
+                        long start = System.nanoTime();
+                        while (!route.features.containsKey(key)) {
+                            if (System.nanoTime() - start > 600_000_000_000L)
+                                throw new AssertionError("stalled at " + player.chunkPosition());
+                            long next = System.nanoTime() + 50_000_000;
+                            tick.setInt(server, server.getTickCount() + 1);
+                            level.tick(() -> true);
+                            do {
+                                if (!source.pollTask() && !server.pollTask()) LockSupport.parkNanos(250_000);
+                            } while (System.nanoTime() < next);
+                        }
+                        long elapsed = System.nanoTime() - start;
+                        stalled += elapsed;
+                        System.out.printf(Locale.ROOT, "ASP_STOP tick=%d ms=%.3f%n", i, elapsed / 1e6);
+                    }
                 }
+                if (NOISE) System.out.printf(Locale.ROOT, "ASP_STALL ms=%.3f%n", stalled / 1e6);
+                RouteCost.stop();
+                route.report(level);
+                if (route.admission != null) route.admission.report(route.begin);
+            } finally {
+                current = null;
+                RouteCost.stop();
+                level.removePlayerImmediately(player, Entity.RemovalReason.DISCARDED);
             }
-            if (NOISE) System.out.printf(Locale.ROOT, "ASP_STALL ms=%.3f%n", stalled / 1e6);
-            RouteCost.stop();
-            route.report(level);
-            if (route.admission != null) route.admission.report(route.begin);
-        } finally {
-            current = null;
-            RouteCost.stop();
-            level.removePlayerImmediately(player, Entity.RemovalReason.DISCARDED);
-            EntityTimes.stop();
         }
     }
 

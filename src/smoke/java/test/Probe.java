@@ -238,7 +238,8 @@ public class Probe implements PreLaunchEntrypoint {
         verifyDispatch();
         verifyPredictions();
         verifyProfiles();
-        int worlds = Integer.getInteger("asp.entityWorlds", Route.NOISE ? 2 : 1);
+        int worlds = Integer.getInteger("asp.routeWorlds",
+                Integer.getInteger("asp.entityWorlds", Route.NOISE ? 2 : 1));
         for (int round = 1; round <= worlds; round++) runWorld(round, worlds);
     }
 
