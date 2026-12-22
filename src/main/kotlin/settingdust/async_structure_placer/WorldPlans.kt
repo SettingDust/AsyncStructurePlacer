@@ -18,6 +18,8 @@ import net.minecraft.world.level.levelgen.WorldgenRandom
 import net.minecraft.world.level.levelgen.structure.StructureSet
 import net.minecraft.world.level.levelgen.structure.StructureStart
 import net.minecraft.world.level.levelgen.structure.placement.RandomSpreadStructurePlacement
+import net.minecraft.world.level.levelgen.structure.BuiltinStructureSets
+import net.minecraft.world.level.levelgen.structure.structures.WoodlandMansionStructure
 import org.slf4j.LoggerFactory
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicLong
@@ -37,7 +39,8 @@ interface OriginFilter {
     fun aspBlockedSets(): Set<ResourceLocation>
 }
 
-internal data class PlanResult(val start: StructureStart, val unreadableSet: ResourceLocation? = null)
+// Any indexed save or completed rejection owns the set. A failed prediction leaves it to vanilla.
+internal data class PlanResult(val start: StructureStart, val blockedSet: ResourceLocation? = null)
 
 class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     companion object {
@@ -54,6 +57,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     }
 
     private val state = level.chunkSource.generatorState
+    private val origins = CandidateOrigins(state)
     private val generator = level.chunkSource.generator
     private val dimension = level.dimension().location()
     private val generated = AtomicLong()
@@ -86,18 +90,17 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     private inner class Catalog {
         val groups by lazy { analyzeGroups() }
         val byId by lazy { groups.associateBy { it.id } }
-        val predicted by lazy {
-            groups.filter { group ->
-                group.set.structures().all { it.structure().value().javaClass == JigsawStructure::class.java }
-            }.associateBy { it.id }
-        }
+        val predicted by lazy { groups.filter { it.canPredict }.associateBy { it.id } }
     }
     @Volatile private var catalog = Catalog()
     private val groups get() = catalog.groups
 
     @Synchronized
     fun invalidatePredictions() {
-        catalog = Catalog()
+        synchronized(cache) {
+            catalog = Catalog()
+            cache.invalidateStarts()
+        }
         previous = emptySet()
         predictions.update({ false }) { emptySet() }
     }
@@ -122,14 +125,8 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     private fun rankedTargets(player: ChunkPos, eligible: Collection<Group>): Iterator<Key> {
         val distances = mutableMapOf<Key, Int>()
         for (group in eligible) {
-            val placement = group.placement
-            val radius = group.radius + PLANNING_RADIUS
-            cells(player.x, player.z, radius, placement.spacing()) { x, z ->
-                val pos = placement.getPotentialStructureChunk(state.levelSeed, x, z)
-                val distance = player.getChessboardDistance(pos)
-                if (distance <= radius && placement.isStructureChunk(state, pos.x, pos.z)) {
-                    distances[Key(group, pos)] = distance - group.radius
-                }
+            origins.forEach(group.placement, player, group.radius + PLANNING_RADIUS) { pos, distance ->
+                distances[Key(group, pos)] = distance - group.radius
             }
         }
         return distances.entries.sortedBy { it.value }.take(MAX_TARGETS).map { it.key }.iterator()
@@ -151,9 +148,11 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
 
     private class Group(
         val id: ResourceLocation, val set: StructureSet,
-        val placement: RandomSpreadStructurePlacement, val profiles: List<StructureProfile>
+        val placement: RandomSpreadStructurePlacement, val profiles: List<StructureProfile>,
+        val canPredict: Boolean
     ) {
-        val radius = profiles.maxOf { it.radius }
+        // Local-only sets have no Jigsaw profile and use the fixed prediction range.
+        val radius = profiles.maxOfOrNull { it.radius } ?: 0
         val requiresExtendedReferences = radius > 8
     }
 
@@ -162,10 +161,18 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             val id = holder.unwrapKey().orElse(null)?.location() ?: return@mapNotNull null
             val set = holder.value()
             val placement = set.placement() as? RandomSpreadStructurePlacement ?: return@mapNotNull null
-            val profiles = set.structures().map { entry ->
-                entry.structure().value().jigsawProfile(level) ?: return@mapNotNull null
-            }
-            Group(id, set, placement, profiles)
+            val members = set.structures()
+            if (members.isEmpty()) return@mapNotNull null
+            val mansion = id == BuiltinStructureSets.WOODLAND_MANSIONS.location() &&
+                members.all { it.structure().value().javaClass == WoodlandMansionStructure::class.java }
+            val jigsaw = members.all { it.structure().value().javaClass == JigsawStructure::class.java }
+            // A partial radius would run weighted selection for unsupported members too.
+            // Keep the group for saved layouts, but only search when every member has bounds.
+            val profiles = if (members.all { it.structure().value() is JigsawStructureAccess }) {
+                members.map { requireNotNull(it.structure().value().jigsawProfile(level)) }
+            } else emptyList()
+            val canPredict = mansion || (jigsaw && profiles.size == members.size)
+            Group(id, set, placement, profiles, canPredict)
         }.also { sets ->
             log.info("[ASP] planner active dimension={} sets={}", dimension, sets.size)
             for (group in sets) {
@@ -173,8 +180,9 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                     "${entry.structure().unwrapKey().orElse(null)?.location()}=$profile"
                 }
                 log.info(
-                    "[ASP] dimension={} set={} searchChunks={} spacing={} separation={} profiles=[{}]",
-                    dimension, group.id, group.radius, group.placement.spacing(), group.placement.separation(), ranges
+                    "[ASP] dimension={} set={} searchChunks={} predict={} spacing={} separation={} profiles=[{}]",
+                    dimension, group.id, group.radius, group.canPredict, group.placement.spacing(),
+                    group.placement.separation(), ranges
                 )
             }
         }
@@ -203,7 +211,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             } else {
                 rejected.incrementAndGet()
             }
-            saved ?: PlanResult(start)
+            saved ?: PlanResult(start, blockedSet = if (start.isValid) null else group.id)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -240,13 +248,32 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         return StructureStart.INVALID_START
     }
 
-    fun prepareStarts(chunk: ChunkAccess): CompletableFuture<List<StructureStart>> {
+    fun previewStarts(chunk: ChunkAccess) = prepareStarts(chunk, null, catalog)
+
+    fun generateStarts(
+        chunk: ChunkAccess,
+        vanilla: java.util.function.Function<List<StructureStart>, CompletableFuture<ChunkAccess>>
+    ): CompletableFuture<ChunkAccess> {
+        val (owners, snapshot) = synchronized(cache) { cache.beginStarts() to catalog }
+        val task = try {
+            prepareStarts(chunk, owners, snapshot).thenCompose(vanilla)
+        } catch (error: Throwable) {
+            owners.finish(false)
+            throw error
+        }
+        // Cancelling the caller must not release ownership while vanilla is still running.
+        return task.whenComplete { _, error -> owners.finish(error == null) }.copy()
+    }
+
+    private fun prepareStarts(
+        chunk: ChunkAccess, owners: PlanCache<Key, PlanResult>.Starts?, snapshot: Catalog
+    ): CompletableFuture<List<StructureStart>> {
         val pos = chunk.pos
         val existing = chunk.allStarts.values.filter { it.isValid }.map { it.structure }.toSet()
         return cache.scope.future(queries) {
-            val results = groups.mapNotNull { group ->
+            val results = snapshot.groups.mapNotNull { group ->
                 if (group.set.structures().any { it.structure().value() in existing }) return@mapNotNull null
-                val extended = group.requiresExtendedReferences && group.placement.isStructureChunk(state, pos.x, pos.z)
+                val extended = group.requiresExtendedReferences && origins.contains(group.placement, pos)
                 // Saved layouts still own their origins after a datapack shrinks the set.
                 if (extended || storage.exists(group.id, pos)) {
                     async {
@@ -254,7 +281,10 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                     }
                 } else {
                     // A miss or failed local prediction leaves the normal vanilla attempt intact.
-                    val plan = cache.claim(Key(group, pos)) ?: return@mapNotNull null
+                    val key = Key(group, pos)
+                    val plan = if (owners != null && group.canPredict && !group.requiresExtendedReferences &&
+                        origins.contains(group.placement, pos)) owners.take(key) else cache.claim(key)
+                    if (plan == null) return@mapNotNull null
                     async {
                         try {
                             plan.await()
@@ -265,7 +295,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                     }
                 }
             }.awaitAll()
-            val blocked = results.mapNotNull { it.unreadableSet }
+            val blocked = results.mapNotNull { it.blockedSet }
             (chunk as OriginFilter).aspBlockSets(blocked.toSet())
             results.map { it.start }
         }
@@ -284,12 +314,8 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         }
         if (discover) for (group in snapshot.groups) {
             if (!group.requiresExtendedReferences) continue
-            val placement = group.placement
-            cells(target.x, target.z, group.radius, placement.spacing()) { x, z ->
-                val pos = placement.getPotentialStructureChunk(state.levelSeed, x, z)
-                if (target.getChessboardDistance(pos) in 9..group.radius &&
-                    placement.isStructureChunk(state, pos.x, pos.z)
-                ) candidates.add(Key(group, pos))
+            origins.forEach(group.placement, target, group.radius, minDistance = 9) { pos, _ ->
+                candidates.add(Key(group, pos))
             }
         }
         candidates.map { key ->
@@ -318,13 +344,5 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             "[ASP] closing dimension={} generated={} restored={} invalid={} remoteViews={}",
             dimension, generated, restored, rejected, remoteViews
         )
-    }
-}
-
-private inline fun cells(x: Int, z: Int, radius: Int, spacing: Int, visit: (Int, Int) -> Unit) {
-    for (cx in Math.floorDiv(x - radius, spacing)..Math.floorDiv(x + radius, spacing)) {
-        for (cz in Math.floorDiv(z - radius, spacing)..Math.floorDiv(z + radius, spacing)) {
-            visit(cx * spacing, cz * spacing)
-        }
     }
 }

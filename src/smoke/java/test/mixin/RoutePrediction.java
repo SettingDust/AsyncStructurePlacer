@@ -22,6 +22,7 @@ abstract class RoutePrediction {
     @Inject(method = "targets", at = @At("RETURN"), cancellable = true, require = 1)
     private void select(org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<java.util.Set<?>> ci) {
         test.RouteCost.endRank();
+        Route.ranked(ci.getReturnValue().size());
         if (test.ExpiryTrial.active()) ci.setReturnValue(test.ExpiryTrial.select(ci.getReturnValue()));
         else if (Route.active()) test.AdmissionTrace.event("rank", ci.getReturnValue());
     }

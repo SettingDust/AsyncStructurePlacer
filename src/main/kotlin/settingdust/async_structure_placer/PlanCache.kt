@@ -21,7 +21,48 @@ internal class PlanCache<K, V>(
     private var capacityAvailable: CompletableDeferred<Unit>? = null
 
     @Synchronized
-    fun contains(key: K) = key in pending || key in ready
+    fun contains(key: K) = key in pending || key in ready || reserved(key)
+
+    // Only speculative admission consults these keys. They never stand in for a plan.
+    private var active = mutableMapOf<K, Int>()
+    private val recent = linkedSetOf<K>()
+
+    @Synchronized
+    fun reserved(key: K) = key in active || key in recent
+
+    @Synchronized
+    fun invalidateStarts() {
+        active = mutableMapOf()
+        recent.clear()
+    }
+
+    @Synchronized
+    fun beginStarts() = Starts(active)
+
+    inner class Starts(private val generation: MutableMap<K, Int>) {
+        private val claims = mutableMapOf<K, Deferred<V>?>()
+
+        // Reserve even a promoted task. Its failure can remove it from pending
+        // before the awaiting coroutine hands the set back to vanilla.
+        fun take(key: K): Deferred<V>? = synchronized(this@PlanCache) {
+            if (key !in claims) generation[key] = (generation[key] ?: 0) + 1
+            claim(key).also { claims[key] = it }
+        }
+
+        fun finish(success: Boolean) = synchronized(this@PlanCache) {
+            if (generation !== active) return@synchronized
+            for ((key, plan) in claims) {
+                val count = generation.getValue(key)
+                if (count == 1) generation.remove(key) else generation[key] = count - 1
+                if (success && (plan == null || plan.isCancelled)) {
+                    recent.remove(key)
+                    recent.add(key)
+                    if (recent.size > capacity) recent.remove(recent.first())
+                }
+            }
+            claims.clear()
+        }
+    }
 
     @Synchronized
     fun ready(key: K) = key in ready
@@ -99,6 +140,9 @@ internal class PlanCache<K, V>(
 
     override fun close() {
         scope.cancel()
-        synchronized(this) { ready.clear() }
+        synchronized(this) {
+            invalidateStarts()
+            ready.clear()
+        }
     }
 }

@@ -14,11 +14,14 @@ import net.minecraft.world.level.storage.LevelResource;
 import settingdust.async_structure_placer.*;
 
 /** Each round owns a new GameTestServer and a fresh temporary save. */
-final class RecoveryTrial {
-    static final boolean ENABLED = Boolean.getBoolean("asp.recoveryTrial");
+public final class RecoveryTrial {
+    public static final boolean MIXED = Boolean.getBoolean("asp.mixedTrial");
+    static final boolean ENABLED = MIXED || Boolean.getBoolean("asp.recoveryTrial");
     enum Mode {
         SOURCE, INTACT, TRUNCATED, MISSING_TEMPLATE, SHRUNK,
-        INTACT_FIRST, TRUNCATED_FIRST, MISSING_TEMPLATE_FIRST;
+        INTACT_FIRST, TRUNCATED_FIRST, MISSING_TEMPLATE_FIRST,
+        REJECT_FIRST_DRAW, VILLAGE_FIRST_DRAW, MIXED_SAVE, MIXED_SAVE_FIRST,
+        REPLACEMENT_ONLY, REMOVED, REMOVED_FIRST;
 
         boolean originFirst() { return name().endsWith("_FIRST"); }
         Mode fixture() { return originFirst() ? valueOf(name().replace("_FIRST", "")) : this; }
@@ -28,14 +31,49 @@ final class RecoveryTrial {
     private static Path source, relative;
     private static int pieces;
     private static long baseline;
+    private static final StringBuffer attempts = new StringBuffer();
+
+    static Mode[] modes() {
+        return MIXED ? new Mode[]{Mode.SOURCE, Mode.REJECT_FIRST_DRAW, Mode.VILLAGE_FIRST_DRAW,
+                Mode.REPLACEMENT_ONLY, Mode.REMOVED, Mode.REMOVED_FIRST, Mode.MIXED_SAVE, Mode.MIXED_SAVE_FIRST}
+                : Arrays.copyOf(Mode.values(), Mode.REJECT_FIRST_DRAW.ordinal());
+    }
+
+    public static void observe(net.minecraft.core.RegistryAccess registry,
+            net.minecraft.world.level.levelgen.structure.Structure structure, ChunkPos pos) {
+        if (!ORIGIN.equals(pos)) return;
+        var id = registry.registryOrThrow(Registries.STRUCTURE).getKey(structure);
+        if (ResourceLocation.withDefaultNamespace("village_plains").equals(id)) attempts.append("V");
+        if (ResourceLocation.withDefaultNamespace("reject_mine").equals(id)) attempts.append("R");
+        if (ResourceLocation.withDefaultNamespace("replacement").equals(id)) attempts.append("N");
+    }
 
     static void prepare(Mode mode, Path world, Path structure, Path smallSet) throws Exception {
+        attempts.setLength(0);
         if (mode == Mode.SOURCE) return;
         // Give a second, vanilla-range set exactly the same candidate origins.
         Files.writeString(smallSet, """
                 {"structures":[{"structure":"minecraft:small","weight":1}],
                  "placement":{"type":"minecraft:random_spread","spacing":34,"separation":8,"salt":10387312}}
                 """);
+        if (mode == Mode.REPLACEMENT_ONLY || mode.fixture() == Mode.REMOVED) {
+            // Keep village_plains registered for deserialization, but remove it from villages.
+            Files.copy(structure.resolveSibling("small.json"), structure.resolveSibling("replacement.json"));
+            Files.writeString(smallSet.resolveSibling("villages.json"),
+                    Files.readString(smallSet).replace("minecraft:small", "minecraft:replacement"));
+            if (mode == Mode.REPLACEMENT_ONLY) return;
+        } else if (MIXED) {
+            Files.writeString(structure.resolveSibling("reject_mine.json"), """
+                    {"type":"minecraft:mineshaft","biomes":"minecraft:the_end",
+                     "mineshaft_type":"normal","spawn_overrides":{},"step":"underground_structures"}
+                    """);
+            boolean villageFirst = mode == Mode.VILLAGE_FIRST_DRAW;
+            Files.writeString(smallSet.resolveSibling("villages.json"), """
+                    {"structures":[{"structure":"minecraft:reject_mine","weight":%d},{"structure":"minecraft:village_plains","weight":%d}],
+                     "placement":{"type":"minecraft:random_spread","spacing":34,"separation":8,"salt":10387312}}
+                    """.formatted(villageFirst ? 1 : 7, villageFirst ? 7 : 1));
+            if (mode.fixture() != Mode.MIXED_SAVE) return;
+        }
         if (mode == Mode.SHRUNK) {
             Files.writeString(structure, Files.readString(structure.resolveSibling("small.json")));
             Files.writeString(smallSet.resolveSibling("villages.json"), """
@@ -63,6 +101,31 @@ final class RecoveryTrial {
                 .get(ResourceLocation.withDefaultNamespace("village_plains"));
         var profile = StructureProfile.Companion.analyze(level, village, (JigsawStructureAccess) village);
         if ((profile.getRadius() <= 8) != (mode == Mode.SHRUNK)) throw new AssertionError(profile);
+        if (mode == Mode.REPLACEMENT_ONLY) {
+            var origin = level.getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.STRUCTURE_STARTS);
+            var replacement = level.registryAccess().registryOrThrow(Registries.STRUCTURE)
+                    .get(ResourceLocation.withDefaultNamespace("replacement"));
+            var start = origin.getStartForStructure(replacement);
+            if (!"N".contentEquals(attempts) || start == null || !start.isValid() || origin.getStartForStructure(village) != null)
+                throw new AssertionError("replacement control " + attempts);
+            System.out.println("ASP_REPLACEMENT_OK pieces=" + start.getPieces().size());
+            return;
+        }
+        if (mode == Mode.REJECT_FIRST_DRAW || mode == Mode.VILLAGE_FIRST_DRAW) {
+            var edge = level.getChunk(EDGE.x, EDGE.z, ChunkStatus.STRUCTURE_REFERENCES);
+            if (!attempts.isEmpty() || ((LocalView)edge).aspStarts().stream().anyMatch(s -> s.getStructure() == village))
+                throw new AssertionError("mixed set planned remotely: " + attempts);
+            var origin = level.getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.STRUCTURE_STARTS);
+            var start = origin.getStartForStructure(village);
+            var expected = mode == Mode.REJECT_FIRST_DRAW ? "RV" : "V";
+            if (!expected.contentEquals(attempts) || start == null || start.getPieces().size() != pieces
+                    || Files.exists(root.resolve(relative))) throw new AssertionError("mixed fallback " + attempts);
+            var context = net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext.fromLevel(level);
+            if (!start.createTag(context, ORIGIN).equals(NbtIo.readCompressed(source, NbtAccounter.unlimitedHeap())))
+                throw new AssertionError("mixed layout differs from source");
+            System.out.printf("ASP_MIXED mode=%s attempts=%s pieces=%d%n", mode, attempts, pieces);
+            return;
+        }
         var before = mode == Mode.SOURCE ? null : Files.readAllBytes(root.resolve(relative));
         if (mode.originFirst()) level.getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.STRUCTURE_STARTS);
         var chunk = level.getChunk(EDGE.x, EDGE.z, ChunkStatus.STRUCTURE_REFERENCES);
@@ -102,7 +165,17 @@ final class RecoveryTrial {
                 mode, profile.getRadius(), remote == null ? 0 : remote.getPieces().size(), query.size(), blocks, local,
                 center != null && center == remote);
         if (!Arrays.equals(before, Files.readAllBytes(root.resolve(relative)))) throw new AssertionError("save rewritten");
-        if (mode.fixture() == Mode.INTACT || mode == Mode.SHRUNK) {
+        if (mode.fixture() == Mode.MIXED_SAVE && !attempts.isEmpty())
+            throw new AssertionError("regenerated saved mixed set " + attempts);
+        if (mode.fixture() == Mode.REMOVED) {
+            var replacement = level.registryAccess().registryOrThrow(Registries.STRUCTURE)
+                    .get(ResourceLocation.withDefaultNamespace("replacement"));
+            var extra = origin.getStartForStructure(replacement);
+            if (!attempts.isEmpty() || extra != null)
+                throw new AssertionError("second start " + attempts + " pieces=" + (extra == null ? 0 : extra.getPieces().size()));
+        }
+        if (mode.fixture() == Mode.INTACT || mode == Mode.SHRUNK || mode.fixture() == Mode.MIXED_SAVE
+                || mode.fixture() == Mode.REMOVED) {
             if (local != pieces || center != remote || blocks != baseline) throw new AssertionError("lost saved layout");
         } else {
             if (remote != null || blocks != 0 || local != 0) throw new AssertionError("unreadable layout regenerated");

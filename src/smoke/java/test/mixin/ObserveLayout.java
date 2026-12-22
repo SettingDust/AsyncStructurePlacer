@@ -19,6 +19,16 @@ abstract class ObserveLayout {
     private StructureStart asp$layout(RegistryAccess registry, ChunkGenerator generator, BiomeSource biomes,
             RandomState state, StructureTemplateManager templates, long seed, ChunkPos pos, int references,
             LevelHeightAccessor level, Predicate<Holder<Biome>> valid, Operation<StructureStart> original) {
+        if (test.RecoveryTrial.MIXED) test.RecoveryTrial.observe(registry, (Structure)(Object)this, pos);
+        if (test.RemoteTrial.ENABLED) test.RemoteTrial.generating((Structure)(Object)this, pos);
+        if (test.DemandTrial.ENABLED && (Object)this instanceof
+                net.minecraft.world.level.levelgen.structure.structures.WoodlandMansionStructure mansion)
+            return test.DemandTrial.generate(mansion, pos, () -> original.call(
+                    registry, generator, biomes, state, templates, seed, pos, references, level, valid));
+        if (Boolean.getBoolean("asp.mansionTrial") && (Object)this instanceof
+                net.minecraft.world.level.levelgen.structure.structures.WoodlandMansionStructure)
+            return test.MansionTrial.generate(pos, () -> original.call(
+                    registry, generator, biomes, state, templates, seed, pos, references, level, valid));
         return CancellationChecks.observe(pos, () -> original.call(
                 registry, generator, biomes, state, templates, seed, pos, references, level, valid));
     }

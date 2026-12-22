@@ -37,7 +37,7 @@ final class PredictionChecks {
         if (level.getChunkSource().getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS, false) != null)
             throw new AssertionError("prediction loaded local origin");
         var blank = level.getChunk(pos.x, pos.z, ChunkStatus.EMPTY);
-        var predicted = planner.prepareStarts(blank).join().stream()
+        var predicted = planner.previewStarts(blank).join().stream()
                 .filter(s -> s.isValid() && s.getStructure() == local).findFirst().orElseThrow();
         var actual = level.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS).getStartForStructure(local);
         if (actual != predicted) throw new AssertionError("local prediction regenerated");

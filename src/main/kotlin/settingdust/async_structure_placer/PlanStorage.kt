@@ -103,7 +103,8 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
                     box.maxX() == bb[3] && box.maxY() <= bb[4] && box.maxZ() == bb[5])
                 if (box.maxY() < bb[4]) box.encapsulate(BlockPos(bb[3], bb[4], bb[5]))
             }
-            PlanResult(start)
+            // Vanilla cannot recognize an old start once it leaves the current set.
+            PlanResult(start, blockedSet = id)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (error: Exception) {

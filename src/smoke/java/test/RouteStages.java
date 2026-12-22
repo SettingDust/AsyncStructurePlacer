@@ -39,6 +39,20 @@ public final class RouteStages {
                 (span.start - zero) / 1e6, (span.end - zero) / 1e6);
     }
 
+    void window(long begin, long joined, ChunkPos start) {
+        var span = steps.get(new Key(start.toLong(), ChunkStatus.FEATURES));
+        var deps = span.step.accumulatedDependencies();
+        int radius = 0;
+        for (int d = 1; d <= deps.getRadius(); d++) {
+            if (deps.get(d).isOrAfter(ChunkStatus.STRUCTURE_STARTS)) radius = d;
+        }
+        System.out.printf(Locale.ROOT, "ASP_WINDOW radius=%d joined=%.3f%n", radius, (joined - begin) / 1e6);
+        for (var key : steps.keySet()) {
+            if (key.status == ChunkStatus.STRUCTURE_STARTS && start.getChessboardDistance(new ChunkPos(key.pos)) > radius)
+                System.out.println("ASP_OUTER " + describe(key, begin));
+        }
+    }
+
     void report(long pos, long zero) {
         var request = requests.get(pos);
         long level = levels.getOrDefault(pos, 0L);

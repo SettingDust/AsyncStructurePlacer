@@ -84,7 +84,12 @@ public class Probe implements PreLaunchEntrypoint {
 
             var prediction = cache.request("shared", false, c -> { throw failure; });
             var demand = cache.request("shared", c -> { throw new AssertionError("duplicate work"); });
-            if (demand != prediction || cache.claim("shared") != demand) throw new AssertionError("promotion");
+            var owner = cache.beginStarts();
+            if (demand != prediction || owner.take("shared") != demand) throw new AssertionError("promotion");
+            prediction.invokeOnCompletion(error -> {
+                if (!cache.reserved("shared")) throw new AssertionError("failure gap");
+                return kotlin.Unit.INSTANCE;
+            });
             var first = cache.collect(List.of(demand), List::getFirst);
             var second = cache.collect(List.of(prediction), List::getFirst);
             cache.cancelPredictionsOutside(k -> false);
@@ -100,6 +105,8 @@ public class Probe implements PreLaunchEntrypoint {
                     if (cause != failure) throw new AssertionError("wrong failure", error);
                 }
             }
+            if (!cache.contains("shared") || cache.claim("shared") != null) throw new AssertionError("fallback gap");
+            owner.finish(false);
             if (cache.contains("shared")) throw new AssertionError("poisoned cache");
             var retry = cache.request("shared", c -> 42);
             if (cache.request("shared", c -> 0) != retry) throw new AssertionError("retry not shared");
@@ -285,13 +292,28 @@ public class Probe implements PreLaunchEntrypoint {
         verifyDispatch();
         verifyPredictions();
         verifyProfiles();
+        if (RangeTrial.ENABLED) {
+            int worlds = RangeTrial.MODES.size();
+            for (int i = 1; i <= worlds; i++) runWorld(i, worlds);
+            System.out.println("ASP_RANGE_OK");
+            return;
+        }
+        if (MansionTrial.ENABLED) {
+            int worlds = LocalMansions.ENABLED ? LocalMansions.Mode.values().length : 3;
+            if (DemandTrial.ENABLED) worlds = 4;
+            for (int i = 1; i <= worlds; i++) runWorld(i, worlds);
+            System.out.println("ASP_MANSION_OK");
+            return;
+        }
         if (RecoveryTrial.ENABLED) {
-            for (var mode : RecoveryTrial.Mode.values()) runWorld(mode.ordinal() + 1, RecoveryTrial.Mode.values().length);
+            var modes = RecoveryTrial.modes();
+            for (int i = 1; i <= modes.length; i++) runWorld(i, modes.length);
             System.out.println("ASP_RECOVERY_OK");
             return;
         }
         int worlds = Integer.getInteger("asp.routeWorlds",
                 Integer.getInteger("asp.entityWorlds", Route.NOISE ? 2 : 1));
+        if (RemoteTrial.ENABLED) worlds = 4;
         for (int round = 1; round <= worlds; round++) runWorld(round, worlds);
     }
 
@@ -305,28 +327,49 @@ public class Probe implements PreLaunchEntrypoint {
                 Files.writeString(pack.resolve("pack.mcmeta"), """
                     {"pack":{"pack_format":48,"description":"test"}}
                     """);
-                try (var input = Probe.class.getResourceAsStream("/village.json")) { Files.copy(input, structure); }
-                // The flat preset only includes villages and strongholds. Use the latter as a small Jigsaw set.
-                Files.writeString(structure.resolveSibling("small.json"), Files.readString(structure)
-                        .replace("256", "48").replace("24", "2"));
-                var smallSet = structure.getParent().resolveSibling("structure_set").resolve("strongholds.json");
-                Files.createDirectories(smallSet.getParent());
-                Files.writeString(smallSet, """
-                        {"structures":[{"structure":"minecraft:small","weight":1}],
-                         "placement":{"type":"minecraft:random_spread","spacing":128,"separation":8,"salt":745}}
-                        """);
-                if (Route.ENABLED) Files.writeString(smallSet, Files.readString(smallSet).replace("128", "16"));
-                if (ExpiryTrial.ENABLED || Route.NOISE) Files.writeString(structure, Files.readString(structure)
-                        .replace("256", "512").replace("24", "48"));
-                if (RecoveryTrial.ENABLED) RecoveryTrial.prepare(RecoveryTrial.Mode.values()[round - 1],
-                        access.getLevelPath(net.minecraft.world.level.storage.LevelResource.ROOT), structure, smallSet);
+                if (MansionTrial.ENABLED) MansionTrial.prepare(round, access.getLevelPath(net.minecraft.world.level.storage.LevelResource.ROOT));
+                if (DemandTrial.ENABLED) DemandTrial.pack(pack);
+                if (!CandidateSurvey.ENABLED && !MansionTrial.ENABLED && !RangeTrial.ENABLED && !Route.RANGE) {
+                    try (var input = Probe.class.getResourceAsStream("/village.json")) { Files.copy(input, structure); }
+                    // The flat preset only includes villages and strongholds. Use the latter as a small Jigsaw set.
+                    Files.writeString(structure.resolveSibling("small.json"), Files.readString(structure)
+                            .replace("256", "48").replace("24", "2"));
+                    var smallSet = structure.getParent().resolveSibling("structure_set").resolve("strongholds.json");
+                    Files.createDirectories(smallSet.getParent());
+                    Files.writeString(smallSet, """
+                            {"structures":[{"structure":"minecraft:small","weight":1}],
+                             "placement":{"type":"minecraft:random_spread","spacing":128,"separation":8,"salt":745}}
+                            """);
+                    if (Route.ENABLED) Files.writeString(smallSet, Files.readString(smallSet).replace("128", "16"));
+                    if (ExpiryTrial.ENABLED || Route.NOISE) Files.writeString(structure, Files.readString(structure)
+                            .replace("256", System.getProperty("asp.villageDistance", "512"))
+                            .replace("24", System.getProperty("asp.villageDepth", "48")));
+                    if (RecoveryTrial.ENABLED) RecoveryTrial.prepare(RecoveryTrial.modes()[round - 1],
+                            access.getLevelPath(net.minecraft.world.level.storage.LevelResource.ROOT), structure, smallSet);
+                }
                 var dummy = new TestFunction("asp", "asp", "empty", 60, 0L, true, h -> h.succeed());
                 try (var server = GameTestServer.create(Thread.currentThread(), access,
                         ServerPacksSource.createPackRepository(access), List.of(dummy), new BlockPos(0, 80, 0))) {
                     server.initServer();
                     var level = server.overworld();
+                    if (RangeTrial.ENABLED) {
+                        RangeTrial.run(level, round);
+                        return;
+                    }
+                    if (MansionTrial.ENABLED) {
+                        MansionTrial.run(level);
+                        return;
+                    }
+                    if (CandidateSurvey.ENABLED) {
+                        CandidateSurvey.run(server);
+                        return;
+                    }
+                    if (RemoteTrial.ENABLED) {
+                        RemoteTrial.run(level, round);
+                        return;
+                    }
                     if (RecoveryTrial.ENABLED) {
-                        RecoveryTrial.verify(RecoveryTrial.Mode.values()[round - 1], level);
+                        RecoveryTrial.verify(RecoveryTrial.modes()[round - 1], level);
                         return;
                     }
                     if (ExpiryTrial.ENABLED) {
@@ -345,7 +388,7 @@ public class Probe implements PreLaunchEntrypoint {
                     var smallPos = ((RandomSpreadStructurePlacement) small.placement()).getPotentialStructureChunk(level.getSeed(), -1024, 0);
                     var blank = level.getChunk(smallPos.x, smallPos.z, ChunkStatus.EMPTY);
                     var local = small.structures().getFirst().structure().value();
-                    if (((PlanOwner) level).aspPlans().prepareStarts(blank).join().stream()
+                    if (((PlanOwner) level).aspPlans().previewStarts(blank).join().stream()
                             .anyMatch(start -> start.isValid() && start.getStructure() == local))
                         throw new AssertionError("ASP planned a vanilla-range start");
                     var vanilla = level.getChunk(smallPos.x, smallPos.z, ChunkStatus.STRUCTURE_STARTS).getStartForStructure(local);

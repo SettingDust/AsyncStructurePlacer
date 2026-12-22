@@ -24,20 +24,37 @@ public final class Route {
     private static final boolean LONG = "long".equals(MODE);
     private static final boolean ON_JOIN = Boolean.getBoolean("asp.predictOnJoin");
     public static final boolean NOISE = Boolean.getBoolean("asp.noiseRoute");
+    public static final boolean RANGE = Boolean.getBoolean("asp.routeRange");
+    private int lead = 64;
+    public static int range(int original) {
+        var route = current;
+        return route == null ? original : route.lead;
+    }
+    private final Map<Structure, String> members = new IdentityHashMap<>();
+    private record Origin(String group, long pos) {}
+    private final Map<Origin, Sample> vanilla = new ConcurrentHashMap<>();
+    private volatile int maxRank;
+    public static void ranked(int size) {
+        var route = current;
+        if (route != null && RANGE) route.maxRank = Math.max(route.maxRank, size);
+    }
     private static final int HOLD = Integer.getInteger("asp.holdTicks", 0);
     private final RouteStages stages = Boolean.getBoolean("asp.routeStages") ? new RouteStages() : null;
 
     public static RouteStages stages(ChunkPos pos) {
         var r = current;
-        return r != null && pos.x >= START - 12 && pos.x <= START + 20 && Math.abs(pos.z - Z) <= 12 ? r.stages : null;
+        return r != null && pos.x >= START - 12 && pos.x <= START + 20 && Math.abs(pos.z - Z) <= 16 ? r.stages : null;
     }
 
     private long joined, submittedJoin;
     private static final boolean TURN = "turn".equals(MODE);
     private static final boolean RETURN = "return".equals(MODE);
-    private static final int START = Integer.getInteger("asp.routeStart", 4096), LENGTH = LONG ? 480 : 96, Z = 2;
+    private static final int START = Integer.getInteger("asp.routeStart", 4096);
+    private static final int Z = Integer.getInteger("asp.routeStartZ", 2);
+    private static final int LENGTH = LONG ? 480 : 96;
     private static final int PAUSE = RETURN ? Integer.getInteger("asp.pauseTicks", 0) : 0;
-    private static final int TRAVEL_TICKS = LONG ? 1600 : NOISE ? 1280 : 640;
+    private static final int TRAVEL_TICKS = RANGE ? Integer.getInteger("asp.routeTicks", 1280)
+            : LONG ? 1600 : NOISE ? 1280 : 640;
     private static volatile Route current;
     private final AdmissionTrace admission = NOISE && !OFF ? new AdmissionTrace() : null;
     static AdmissionTrace admission() {
@@ -121,6 +138,16 @@ public final class Route {
         local = level.getChunkSource().getGeneratorState().possibleStructureSets().stream()
                 .filter(h -> h.unwrapKey().orElseThrow().location().getPath().equals("strongholds"))
                 .findFirst().orElseThrow().value().structures().getFirst().structure().value();
+        if (RANGE) {
+            var groups = (Map<?, ?>) read(((PlanOwner) level).aspPlans(), "getPredictedGroups");
+            groups.forEach((id, group) -> {
+                var set = (StructureSet) read(group, "getSet");
+                for (var entry : set.structures()) {
+                    if (members.put(entry.structure().value(), id.toString()) != null)
+                        throw new AssertionError("ambiguous set " + id);
+                }
+            });
+        }
     }
 
     public static boolean active() { return current != null; }
@@ -157,7 +184,7 @@ public final class Route {
             var s = r.tasks.computeIfAbsent(plan, p -> {
                 var pos = (ChunkPos) read(key, "getPos");
                 String id = read(key, "getId").toString();
-                String group = switch (id) {
+                String group = RANGE ? id : switch (id) {
                     case "minecraft:strongholds" -> "local";
                     case "minecraft:villages" -> "extended";
                     default -> id;
@@ -188,6 +215,20 @@ public final class Route {
         if (r == null) return original.get();
         Object job = r.job.get();
         if (job != null) return timed(r.costs.computeIfAbsent(job, ignored -> new Cost()), original);
+        if (RANGE) {
+            var group = r.members.get(structure);
+            if (group == null) return original.get();
+            // One vanilla weighted selection can call generate for several members.
+            var sample = r.vanilla.computeIfAbsent(new Origin(group, pos.toLong()), ignored -> {
+                var miss = new Sample(pos, group, false);
+                miss.hit = "miss";
+                miss.demand = miss.submitted;
+                return miss;
+            });
+            var result = timed(sample.cost, original);
+            sample.finish(result);
+            return result;
+        }
         if (r.local != structure) return original.get();
         var s = r.misses.get(pos.toLong());
         if (s == null || StackWalker.getInstance().walk(frames -> frames.noneMatch(f ->
@@ -216,6 +257,12 @@ public final class Route {
         source.setSimulationDistance(3);
         player.moveTo(START * 16 + 8, 90, Z * 16 + 8, 0, 0);
         var route = new Route(level);
+        if (RANGE) {
+            int fixed = Integer.getInteger("asp.routeLead", 0);
+            if (fixed == 0 && worlds != 5) throw new IllegalArgumentException("expected five comparison worlds");
+            route.lead = fixed != 0 ? fixed : (round == 3 || round == 4 ? 128 : 64);
+            System.out.printf("ASP_RANGE_ROUTE round=%d lead=%d start=%d ticks=%d%n", round, route.lead, START, TRAVEL_TICKS);
+        }
         try (var recording = RouteRecording.start(round, worlds)) {
             RouteCost.start();
             current = route;
@@ -298,18 +345,20 @@ public final class Route {
             tasks.forEach((p, s) -> s.resident = resident.containsValue(p));
         }
         var context = net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext.fromLevel(level);
-        var samples = new ArrayList<>(tasks.values());
+        List<Sample> samples;
+        synchronized (tasks) { samples = new ArrayList<>(tasks.values()); }
+        samples.addAll(vanilla.values());
         misses.values().stream().filter(s -> s.demand != 0).forEach(samples::add);
         samples.sort(Comparator.comparingLong(s -> s.submitted));
         // Noise worlds also finish spawn-region tasks that started before instrumentation.
-        if (NOISE) samples.removeIf(s -> s.pos.x < START - 64 - s.radius || s.pos.x > START + LENGTH + 64 + s.radius);
+        if (NOISE) samples.removeIf(s -> s.pos.x < START - lead - s.radius || s.pos.x > START + LENGTH + lead + s.radius);
         var aborted = new HashSet<String>();
         for (var s : samples) {
             var key = s.group + "/" + s.pos.toLong();
             boolean retry = aborted.remove(key);
             if (s.cancelled) aborted.add(key);
             if (s.demand != 0 && (s.layout == null || s.cost.start == 0)) throw new AssertionError("missing demand " + key);
-            long eligible = snapshots.stream().filter(v -> new ChunkPos(v.pos).getChessboardDistance(s.pos) <= 64 + s.radius)
+            long eligible = snapshots.stream().filter(v -> new ChunkPos(v.pos).getChessboardDistance(s.pos) <= lead + s.radius)
                     .mapToLong(Visit::time).findFirst().orElse(0);
             var targets = s.layout == null ? Set.<Long>of() : placements.getOrDefault(s.layout, Set.of());
             var target = targets.stream().filter(features::containsKey).min(Comparator.comparingLong(features::get)).orElse(null);
@@ -339,6 +388,9 @@ public final class Route {
         // Use the same nine centerline chunks and include synchronous join overhead.
         long firstBatch = visits.stream().limit(9).mapToLong(v -> features.get(v.pos)).max().orElseThrow();
         if (stages != null) {
+            stages.window(begin, joined, new ChunkPos(START, Z));
+            visits.stream().limit(9).forEach(v -> System.out.printf(Locale.ROOT,
+                    "ASP_VISIT x=%d visit=%.3f finish=%.3f%n", new ChunkPos(v.pos).x, ms(v.time), ms(features.get(v.pos))));
             visits.stream().limit(9).forEach(v -> stages.report(v.pos, joined));
             var early = samples.stream().filter(s -> s.predicted && s.cost.start > 0 && s.cost.start <= firstBatch).toList();
             long cpu = early.stream().filter(s -> s.done > 0 && s.done <= firstBatch).mapToLong(s -> s.cost.cpu).sum();
@@ -353,6 +405,7 @@ public final class Route {
                 (features.get(visits.getFirst().pos) - joined) / 1e6, (firstBatch - joined) / 1e6);
         long predicted = tasks.values().stream().filter(s -> s.predicted).count();
         if (OFF != (predicted == 0)) throw new AssertionError("prediction switch " + predicted);
+        if (RANGE && maxRank != lead) throw new AssertionError("max candidates " + maxRank);
         System.out.printf(Locale.ROOT, "ASP_ROUTE_OK mode=%s off=%b keep=%b pause=%d predicted=%d covered=%d/%d features=%d pivotMs=%.2f arrivalMs=%.2f endpointFirstMs=%.2f late=%d maxLateMs=%.2f backLateMs=%.2f%n",
                 MODE, OFF, Boolean.getBoolean("asp.keepPredictions"), PAUSE, predicted, covered, expected.size(), features.size(),
                 ms(pivot), ms(arrival), ms(features.get(endpoint)), Arrays.stream(late).filter(v -> v > 0).count(),

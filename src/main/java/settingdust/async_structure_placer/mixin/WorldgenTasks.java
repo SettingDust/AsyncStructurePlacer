@@ -24,7 +24,7 @@ abstract class WorldgenTasks {
         if (!context.level().getServer().getWorldData().worldGenOptions().generateStructures()) {
             return original.call(context, step, cache, chunk);
         }
-        return ((PlanOwner) context.level()).aspPlans().prepareStarts(chunk).thenCompose(starts -> {
+        return ((PlanOwner) context.level()).aspPlans().generateStarts(chunk, starts -> {
             for (StructureStart start : starts) {
                 if (start.isValid()) chunk.setStartForStructure(start.getStructure(), start);
             }

@@ -1,0 +1,93 @@
+package test;
+
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.levelgen.structure.Structure;
+import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext;
+import net.minecraft.world.level.storage.LevelResource;
+import settingdust.async_structure_placer.*;
+
+/** No saved fixtures, no player prediction. Compare independent fresh-world request orders. */
+public final class RemoteTrial {
+    public static final boolean ENABLED = Boolean.getBoolean("asp.remoteTrial");
+    private static final ChunkPos ORIGIN = new ChunkPos(346, 5);
+    private static final ResourceLocation SET = ResourceLocation.withDefaultNamespace("villages");
+    private static final AtomicInteger generated = new AtomicInteger(), speculative = new AtomicInteger();
+    private static volatile Structure village;
+    private static CompoundTag baseline;
+    private static List<BlockState> states;
+
+    public static void requested(boolean demand) {
+        if (!demand) speculative.incrementAndGet();
+    }
+
+    public static void generating(Structure structure, ChunkPos pos) {
+        if (structure == village && ORIGIN.equals(pos)) generated.incrementAndGet();
+    }
+
+    private static boolean loaded(ServerLevel level) {
+        return level.getChunkSource().getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.EMPTY, false) != null;
+    }
+
+    static void run(ServerLevel level, int round) throws Exception {
+        boolean first = round % 2 == 0, far = round > 2;
+        var target = far ? new ChunkPos(345, 20) : new ChunkPos(356, 5);
+        var plans = ((PlanOwner)level).aspPlans();
+        var root = level.getServer().getWorldPath(LevelResource.ROOT).resolve("async_structure_placer/v2");
+        if (Files.exists(root)) try (var files = Files.walk(root)) {
+            if (files.anyMatch(p -> p.getFileName().toString().startsWith("346.5."))) throw new AssertionError("saved origin");
+        }
+        if (loaded(level) || plans.isReady(SET, ORIGIN) || level.getSeed() != 0) throw new AssertionError("warm origin");
+        generated.set(0);
+        village = level.registryAccess().registryOrThrow(Registries.STRUCTURE).get(ResourceLocation.withDefaultNamespace("village_plains"));
+        var early = first ? level.getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.STRUCTURE_STARTS).getStartForStructure(village) : null;
+        if (first && (early == null || !early.isValid() || generated.get() != 1)) throw new AssertionError("origin first");
+        var edge = level.getChunk(target.x, target.z, ChunkStatus.STRUCTURE_REFERENCES);
+        var matches = ((LocalView)edge).aspStarts().stream().filter(s -> s.getStructure() == village && s.getChunkPos().equals(ORIGIN)).toList();
+        if (matches.size() != 1 || generated.get() != 1 || (!first && loaded(level))) throw new AssertionError("discovery " + matches.size() + " calls=" + generated + " loaded=" + loaded(level));
+        var remote = matches.getFirst();
+        if (!remote.getBoundingBox().intersects(target.getMinBlockX(), target.getMinBlockZ(), target.getMaxBlockX(), target.getMaxBlockZ()))
+            throw new AssertionError("no intersection");
+        var context = StructurePieceSerializationContext.fromLevel(level);
+        var tag = remote.createTag(context, ORIGIN);
+        if (!first && !far) {
+            for (var stage : List.of(ChunkStatus.BIOMES, ChunkStatus.NOISE, ChunkStatus.SURFACE, ChunkStatus.CARVERS)) {
+                level.getChunk(target.x, target.z, stage);
+                var origin = level.getChunkSource().getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.EMPTY, false);
+                System.out.printf("ASP_REMOTE_STAGE target=%s origin=%s%n", stage,
+                        origin == null ? "absent" : origin.getPersistedStatus());
+            }
+        }
+        var placed = level.getChunk(target.x, target.z, ChunkStatus.FEATURES);
+        boolean afterFeatures = loaded(level);
+        var query = level.structureManager().startsForStructure(target, s -> s == village).stream()
+                .filter(s -> s.getChunkPos().equals(ORIGIN)).toList();
+        if (far && !first && (afterFeatures || loaded(level))) throw new AssertionError("far placement loaded origin");
+        if (!query.equals(List.of(remote)) || edge.getReferencesForStructure(village).contains(ORIGIN.toLong()))
+            throw new AssertionError("missing query or leaked vanilla reference");
+        var blocks = BlockPos.betweenClosedStream(target.getMinBlockX(), level.getMinBuildHeight(), target.getMinBlockZ(),
+                target.getMaxBlockX(), level.getMaxBuildHeight() - 1, target.getMaxBlockZ()).map(placed::getBlockState).toList();
+        long markers = blocks.stream().filter(b -> b.is(Blocks.DIRT_PATH) || b.is(Blocks.COBBLESTONE) || b.is(Blocks.OAK_PLANKS)).count();
+        if (markers == 0 || blocks.size() != level.getHeight() * 256) throw new AssertionError("placement");
+        var center = level.getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.STRUCTURE_STARTS).getStartForStructure(village);
+        if (remote != center || (first && early != center) || generated.get() != 1 || speculative.get() != 0)
+            throw new AssertionError("reuse calls=" + generated + " speculative=" + speculative);
+        if (!first) { baseline = tag; states = blocks; }
+        if (!tag.equals(baseline) || !blocks.equals(states)) throw new AssertionError("order changed layout or placement");
+        var hash = com.google.common.hash.Hashing.murmur3_128().newHasher();
+        hash.putUnencodedChars(tag.toString());
+        for (var state : blocks) hash.putInt(net.minecraft.world.level.block.Block.getId(state));
+        System.out.printf("ASP_REMOTE_OK target=%s originFirst=%s pieces=%d calls=%d speculative=%d loadedAfterFeatures=%s query=%d blocks=%d markers=%d digest=%s%n",
+                target, first, remote.getPieces().size(), generated.get(), speculative.get(), afterFeatures, query.size(), blocks.size(), markers, hash.hash());
+    }
+}

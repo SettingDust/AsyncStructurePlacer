@@ -20,17 +20,17 @@ public final class LimitChecks {
         var json = Structure.DIRECT_CODEC.encodeStart(ops, village).getOrThrow().getAsJsonObject();
 
         check(ops, json, 0, 1, true);
-        check(ops, json, 256, 2048, true);
+        check(ops, json, 64, 512, true);
         check(ops, json, -1, 1, false);
-        check(ops, json, 257, 1, false);
+        check(ops, json, 65, 1, false);
         check(ops, json, 0, 0, false);
-        check(ops, json, 0, 2049, false);
+        check(ops, json, 0, 513, false);
 
         // Without terrain adaptation the extra 12 blocks must not extend the field range.
         json.addProperty("terrain_adaptation", "none");
-        check(ops, json, 256, 2048, true);
-        check(ops, json, 256, 2049, false);
-        System.out.println("ASP_LIMITS size=0..256 max_distance_from_center=1..2048");
+        check(ops, json, 64, 512, true);
+        check(ops, json, 64, 513, false);
+        System.out.println("ASP_LIMITS size=0..64 max_distance_from_center=1..512");
     }
 
     private static void check(RegistryOps<JsonElement> ops, JsonObject json, int size, int distance, boolean valid) {
