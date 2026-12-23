@@ -1,8 +1,0 @@
-{
-  "async_structure_placer.general.predicationGroup": "Structure Prediction Settings",
-  "async_structure_placer.general.predicationGroup.desc": "Configuration for the asynchronous structure prediction system.",
-  "async_structure_placer.general.defaultPredicationRange": "Default Prediction Range",
-  "async_structure_placer.general.defaultPredicationRange.desc": "The default radius (in chunks) to predict and generate structures around the player.",
-  "async_structure_placer.general.predicationRange": "Per-Structure Prediction Range",
-  "async_structure_placer.general.predicationRange.desc": "Override the prediction range for specific structures. Key is the structure ID, value is the radius in chunks."
-}

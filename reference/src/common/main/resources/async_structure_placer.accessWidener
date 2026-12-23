@@ -1,7 +1,0 @@
-accessWidener	v2	named
-
-accessible field net/minecraft/server/MinecraftServer structureTemplateManager Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager;
-extendable class net/minecraft/world/level/levelgen/structure/StructureStart
-accessible class net/minecraft/world/level/levelgen/structure/StructureStart
-accessible field net/minecraft/world/level/levelgen/structure/StructureStart pieceContainer Lnet/minecraft/world/level/levelgen/structure/pieces/PiecesContainer;
-mutable field net/minecraft/world/level/levelgen/structure/StructureStart pieceContainer Lnet/minecraft/world/level/levelgen/structure/pieces/PiecesContainer;
