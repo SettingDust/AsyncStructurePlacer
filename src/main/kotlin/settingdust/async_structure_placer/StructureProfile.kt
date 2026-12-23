@@ -67,7 +67,5 @@ internal data class StructureProfile(
     }
 }
 
-internal fun Structure.jigsawProfile(level: ServerLevel): StructureProfile? {
-    val access = this as? JigsawStructureAccess ?: return null
-    return StructureProfile.analyze(level, this, access)
-}
+internal fun Structure.jigsawProfile(level: ServerLevel): StructureProfile =
+    StructureProfile.analyze(level, this, this as JigsawStructureAccess)

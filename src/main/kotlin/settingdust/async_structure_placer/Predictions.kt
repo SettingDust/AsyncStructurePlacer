@@ -58,8 +58,6 @@ internal class Predictions<K>(
         }
     }
 
-    fun update(targets: () -> Set<K>) = update({ true }, targets)
-
     fun update(keep: (K) -> Boolean, targets: () -> Set<K>) {
         // Invalidate queued submissions before taking the admission lock. Both workers
         // can be busy in synchronous Jigsaw code when the player moves away.

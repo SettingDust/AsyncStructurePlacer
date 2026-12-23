@@ -1,8 +1,6 @@
 package settingdust.async_structure_placer
 
 import kotlinx.coroutines.*
-import kotlinx.coroutines.future.future
-import java.util.concurrent.CompletableFuture
 
 internal const val PREDICTION_PARALLELISM = 2
 
@@ -130,13 +128,6 @@ internal class PlanCache<K, V>(
             wait.await()
         }
     }
-
-    // Only the waiter belongs to the chunk. Plans are siblings in the level scope.
-    fun <R> collect(tasks: List<Deferred<V>>, transform: (List<V>) -> R): CompletableFuture<R> =
-        scope.future(start = CoroutineStart.UNDISPATCHED) {
-            ensureActive()
-            transform(tasks.awaitAll())
-        }
 
     override fun close() {
         scope.cancel()
