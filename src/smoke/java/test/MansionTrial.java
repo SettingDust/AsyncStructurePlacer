@@ -71,8 +71,8 @@ public final class MansionTrial {
         if (DemandTrial.ENABLED) { DemandTrial.request(key, required, task); return; }
         if (LocalMansions.ENABLED) { LocalMansions.request(key, required, task); return; }
         if (round != 2 || !key.getClass().getName().endsWith("WorldPlans$Key")) return;
-        if (!SET.equals(Route.read(key, "getId"))) return;
-        var pos = Route.read(key, "getPos");
+        if (!SET.equals(Probe.read(key, "getId"))) return;
+        var pos = Probe.read(key, "getPos");
         if (b.equals(pos) && !required) unrelated = task;
         if (!a.equals(pos)) return;
         if (!required) prediction = task;

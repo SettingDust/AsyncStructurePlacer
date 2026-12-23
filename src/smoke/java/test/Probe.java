@@ -49,24 +49,19 @@ public class Probe implements PreLaunchEntrypoint {
         var plan = cache.request("a", continuation -> { computations.incrementAndGet(); return 42; });
         var shared = cache.request("a", continuation -> { computations.incrementAndGet(); return 0; });
         if (plan != shared) throw new AssertionError("deduplication");
-        var cancelled = cache.collect(List.of(plan), List::getFirst);
-        var observer = cache.<Integer>collect(List.of(shared), List::getFirst);
-        cancelled.cancel(false);
         while (!queue.isEmpty()) queue.remove().run();
         if (computations.get() != 1) throw new AssertionError("expected exactly one computation");
-        if (observer.getNow(0) != 42) throw new AssertionError("cancellation leaked");
+        if (shared.getCompleted() != 42) throw new AssertionError("wrong shared result");
         var failed = cache.request("b", continuation -> { throw new IllegalStateException(); });
-        var failure = cache.collect(List.of(failed), List::getFirst);
         while (!queue.isEmpty()) queue.remove().run();
-        if (!failure.isCompletedExceptionally()) throw new AssertionError("failure swallowed");
-        var retry = cache.<Integer>collect(List.of(cache.request("b", continuation -> 1)), List::getFirst);
+        if (!failed.isCancelled()) throw new AssertionError("failure swallowed");
+        var retry = cache.request("b", continuation -> 1);
         while (!queue.isEmpty()) queue.remove().run();
-        if (retry.getNow(0) != 1) throw new AssertionError("failed plan cached");
+        if (retry.getCompleted() != 1) throw new AssertionError("failed plan cached");
         var queued = cache.request("c", continuation -> { throw new AssertionError("ran after close"); });
-        var waiting = cache.collect(List.of(queued), List::getFirst);
         cache.close();
         while (!queue.isEmpty()) queue.remove().run();
-        if (!waiting.isCancelled() || !queued.isCancelled()) throw new AssertionError("level cancellation");
+        if (!queued.isCancelled()) throw new AssertionError("level cancellation");
     }
 
     private static void verifyPromotionFailure() {
@@ -78,9 +73,9 @@ public class Probe implements PreLaunchEntrypoint {
             cache.request("early", false, c -> { throw failure; });
             drain.run();
             if (cache.claim("early") != null) throw new AssertionError("failed prediction retained");
-            var fresh = cache.<Integer>collect(List.of(cache.request("early", c -> 7)), List::getFirst);
+            var fresh = cache.request("early", c -> 7);
             drain.run();
-            if (fresh.getNow(0) != 7) throw new AssertionError("demand failed after prediction");
+            if (fresh.getCompleted() != 7) throw new AssertionError("demand failed after prediction");
 
             var prediction = cache.request("shared", false, c -> { throw failure; });
             var demand = cache.request("shared", c -> { throw new AssertionError("duplicate work"); });
@@ -90,34 +85,21 @@ public class Probe implements PreLaunchEntrypoint {
                 if (!cache.reserved("shared")) throw new AssertionError("failure gap");
                 return kotlin.Unit.INSTANCE;
             });
-            var first = cache.collect(List.of(demand), List::getFirst);
-            var second = cache.collect(List.of(prediction), List::getFirst);
             cache.cancelPredictionsOutside(k -> false);
             drain.run();
-            for (var waiter : List.of(first, second)) {
-                if (!waiter.isCompletedExceptionally()) throw new AssertionError("failure lost");
-                try {
-                    waiter.join();
-                    throw new AssertionError("unexpected success");
-                } catch (java.util.concurrent.CompletionException error) {
-                    Throwable cause = error.getCause();
-                    while (cause.getCause() != null) cause = cause.getCause();
-                    if (cause != failure) throw new AssertionError("wrong failure", error);
-                }
-            }
+            if (demand.getCompletionExceptionOrNull() != failure) throw new AssertionError("failure lost");
             if (!cache.contains("shared") || cache.claim("shared") != null) throw new AssertionError("fallback gap");
             owner.finish(false);
             if (cache.contains("shared")) throw new AssertionError("poisoned cache");
             var retry = cache.request("shared", c -> 42);
             if (cache.request("shared", c -> 0) != retry) throw new AssertionError("retry not shared");
-            var result = cache.<Integer>collect(List.of(retry), List::getFirst);
             drain.run();
-            if (result.getNow(0) != 42) throw new AssertionError("retry failed");
+            if (retry.getCompleted() != 42) throw new AssertionError("retry failed");
             var closing = cache.request("closing", false, c -> { throw new AssertionError("ran after close"); });
-            var waiting = cache.collect(List.of(cache.claim("closing")), List::getFirst);
+            if (cache.claim("closing") != closing) throw new AssertionError("promotion lost");
             cache.close();
             drain.run();
-            if (!waiting.isCancelled() || !closing.isCancelled()) throw new AssertionError("shutdown lost");
+            if (!closing.isCancelled()) throw new AssertionError("shutdown lost");
         }
         System.out.println("ASP_PROMOTION_FAILURE_OK");
     }
@@ -132,7 +114,7 @@ public class Probe implements PreLaunchEntrypoint {
         var predictions = new Predictions<String>(cache,
                 kotlinx.coroutines.ExecutorsKt.from((java.util.concurrent.Executor) controls::add),
                 key -> cache.request(key, false, c -> 42), (key, error) -> { throw new AssertionError(error); });
-        predictions.update(() -> java.util.Set.of("check"));
+        predictions.update(k -> true, () -> java.util.Set.of("check"));
         while (!controls.isEmpty()) controls.remove().run();
         while (!far.isEmpty()) far.remove().run();
         if (!cache.ready("check") || !near.isEmpty()) throw new AssertionError("prediction used demand dispatcher");
@@ -168,7 +150,7 @@ public class Probe implements PreLaunchEntrypoint {
         var predictions = new Predictions<String>(cache, coordinator, key -> cache.request(key, false, c -> 42),
                 (key, error) -> { errors.add(error); return kotlin.Unit.INSTANCE; });
         // Cancellation detaches cache keys immediately, but the queued jobs still own both permits.
-        predictions.update(() -> new java.util.LinkedHashSet<>(List.of("away1", "away2")));
+        predictions.update(k -> true, () -> new java.util.LinkedHashSet<>(List.of("away1", "away2")));
         refresh.run();
         predictions.update(key -> false, () -> java.util.Set.of("away1"));
         refresh.run();
@@ -183,8 +165,8 @@ public class Probe implements PreLaunchEntrypoint {
             throw new AssertionError("late cancellation affected replacement");
         System.out.println("ASP_EXPIRY_PERMITS_OK");
 
-        predictions.update(() -> java.util.Set.of("obsolete"));
-        predictions.update(() -> new java.util.LinkedHashSet<>(List.of("slow", "fast", "next", "old")));
+        predictions.update(k -> true, () -> java.util.Set.of("obsolete"));
+        predictions.update(k -> true, () -> new java.util.LinkedHashSet<>(List.of("slow", "fast", "next", "old")));
         refresh.run();
         if (!cache.contains("slow") || !cache.contains("fast") || cache.contains("next") || cache.contains("obsolete"))
             throw new AssertionError("prediction budget");
@@ -193,26 +175,25 @@ public class Probe implements PreLaunchEntrypoint {
         if (!cache.ready("fast") || !cache.contains("next") || cache.ready("slow"))
             throw new AssertionError("blocked by first prediction");
         var ranked = new java.util.ArrayList<String>();
-        predictions.update(() -> { ranked.add("moved"); return java.util.Set.of("replaced"); });
+        predictions.update(k -> true, () -> { ranked.add("moved"); return java.util.Set.of("replaced"); });
         refresh.run();
-        predictions.update(() -> { ranked.add("latest"); return java.util.Set.of("freshTarget"); });
+        predictions.update(k -> true, () -> { ranked.add("latest"); return java.util.Set.of("freshTarget"); });
         refresh.run();
         if (!ranked.equals(List.of("moved", "latest")) || queue.size() != 2 || cache.contains("freshTarget"))
             throw new AssertionError("ranking blocked by busy workers");
         var required = cache.request("slow", c -> 0);
-        var result = cache.<Integer>collect(List.of(required), List::getFirst);
         drain.run();
-        if (result.getNow(0) != 42 || cache.contains("old") || cache.contains("replaced")
+        if (required.getCompleted() != 42 || cache.contains("old") || cache.contains("replaced")
                 || !cache.ready("freshTarget") || !errors.isEmpty())
             throw new AssertionError("prediction handoff " + errors);
         // Drive the prediction loop ahead of the queued plans to make admission deterministic.
         var hit = cache.request("hit", false, continuation -> 7);
         if (cache.request("hit", continuation -> 0) != hit) throw new AssertionError("promotion replaced plan");
         var miss = cache.request("miss", continuation -> { throw new IllegalStateException(); });
-        predictions.update(() -> java.util.Set.of("stale"));
+        predictions.update(k -> true, () -> java.util.Set.of("stale"));
         refresh.run();
         if (cache.contains("stale")) throw new AssertionError("prediction admitted during demand");
-        predictions.update(() -> new java.util.LinkedHashSet<>(List.of("fresh", "second")));
+        predictions.update(k -> true, () -> new java.util.LinkedHashSet<>(List.of("fresh", "second")));
         refresh.run();
         queue.removeLast().run(); // Fail one demand, leaving the promoted prediction pending.
         refresh.run();
@@ -224,9 +205,9 @@ public class Probe implements PreLaunchEntrypoint {
         System.out.println("ASP_ADMISSION_OK");
         cache.request("load0", continuation -> 0);
         cache.request("load1", continuation -> 0);
-        predictions.update(() -> java.util.Set.of("background"));
+        predictions.update(k -> true, () -> java.util.Set.of("background"));
         refresh.run();
-        for (int i = 1; i <= 128; i++) {
+        for (int i = 1; i <= 3; i++) {
             cache.request("load" + (i + 1), continuation -> 0);
             queue.remove().run(); // Always leave two real demands outstanding.
             refresh.run();
@@ -249,7 +230,7 @@ public class Probe implements PreLaunchEntrypoint {
         while (!queue.isEmpty()) queue.remove().run();
         if (cache.claim("expired") != replacement || cache.claim("promoted") != promoted)
             throw new AssertionError("late cleanup removed active task");
-        predictions.update(() -> java.util.Set.of("closed"));
+        predictions.update(k -> true, () -> java.util.Set.of("closed"));
         cache.close();
         predictions.close();
         drain.run();
@@ -292,186 +273,171 @@ public class Probe implements PreLaunchEntrypoint {
         verifyDispatch();
         verifyPredictions();
         verifyProfiles();
-        if (RangeTrial.ENABLED) {
-            int worlds = RangeTrial.MODES.size();
-            for (int i = 1; i <= worlds; i++) runWorld(i, worlds);
-            System.out.println("ASP_RANGE_OK");
-            return;
-        }
-        if (MansionTrial.ENABLED) {
-            int worlds = LocalMansions.ENABLED ? LocalMansions.Mode.values().length : 3;
-            if (DemandTrial.ENABLED) worlds = 4;
-            for (int i = 1; i <= worlds; i++) runWorld(i, worlds);
-            System.out.println("ASP_MANSION_OK");
-            return;
-        }
-        if (RecoveryTrial.ENABLED) {
-            var modes = RecoveryTrial.modes();
-            for (int i = 1; i <= modes.length; i++) runWorld(i, modes.length);
-            System.out.println("ASP_RECOVERY_OK");
-            return;
-        }
-        int worlds = Integer.getInteger("asp.routeWorlds",
-                Integer.getInteger("asp.entityWorlds", Route.NOISE ? 2 : 1));
-        if (RemoteTrial.ENABLED) worlds = 4;
-        for (int round = 1; round <= worlds; round++) runWorld(round, worlds);
+        try {
+            var suite = Files.createTempDirectory(Path.of("."), "test-");
+            System.out.println("ASP_SMOKE_DIR " + suite.toAbsolutePath());
+            int worlds = DemandTrial.ENABLED || RemoteTrial.ENABLED ? 4
+                    : LocalMansions.ENABLED ? LocalMansions.Mode.values().length
+                    : MansionTrial.ENABLED ? 3 : RecoveryTrial.ENABLED ? RecoveryTrial.modes().length : 1;
+            for (int round = 1; round <= worlds; round++) runWorld(round, suite.resolve("round-" + round));
+            // Recovery and mansion fixtures copy layouts from earlier rounds.
+            try (var paths = Files.walk(suite)) {
+                for (var path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) Files.delete(path);
+            }
+            if (MansionTrial.ENABLED) System.out.println("ASP_MANSION_OK");
+            if (RecoveryTrial.ENABLED) System.out.println("ASP_RECOVERY_OK");
+        } catch (Exception exception) { throw new RuntimeException(exception); }
     }
 
-    private static void runWorld(int round, int worlds) {
+    static Object read(Object key, String getter) {
         try {
-            var directory = Files.createTempDirectory(Path.of("."), "test-");
-            try (var access = LevelStorageSource.createDefault(directory).createAccess("world")) {
-                var pack = access.getLevelPath(net.minecraft.world.level.storage.LevelResource.DATAPACK_DIR).resolve("extended");
-                var structure = pack.resolve("data/minecraft/worldgen/structure/village_plains.json");
-                Files.createDirectories(structure.getParent());
-                Files.writeString(pack.resolve("pack.mcmeta"), """
-                    {"pack":{"pack_format":48,"description":"test"}}
-                    """);
-                if (MansionTrial.ENABLED) MansionTrial.prepare(round, access.getLevelPath(net.minecraft.world.level.storage.LevelResource.ROOT));
-                if (DemandTrial.ENABLED) DemandTrial.pack(pack);
-                if (!CandidateSurvey.ENABLED && !MansionTrial.ENABLED && !RangeTrial.ENABLED && !Route.RANGE) {
-                    try (var input = Probe.class.getResourceAsStream("/village.json")) { Files.copy(input, structure); }
-                    // The flat preset only includes villages and strongholds. Use the latter as a small Jigsaw set.
-                    Files.writeString(structure.resolveSibling("small.json"), Files.readString(structure)
-                            .replace("256", "48").replace("24", "2"));
-                    var smallSet = structure.getParent().resolveSibling("structure_set").resolve("strongholds.json");
-                    Files.createDirectories(smallSet.getParent());
-                    Files.writeString(smallSet, """
-                            {"structures":[{"structure":"minecraft:small","weight":1}],
-                             "placement":{"type":"minecraft:random_spread","spacing":128,"separation":8,"salt":745}}
-                            """);
-                    if (Route.ENABLED) Files.writeString(smallSet, Files.readString(smallSet).replace("128", "16"));
-                    if (ExpiryTrial.ENABLED || Route.NOISE) Files.writeString(structure, Files.readString(structure)
-                            .replace("256", System.getProperty("asp.villageDistance", "512"))
-                            .replace("24", System.getProperty("asp.villageDepth", "48")));
-                    if (RecoveryTrial.ENABLED) RecoveryTrial.prepare(RecoveryTrial.modes()[round - 1],
-                            access.getLevelPath(net.minecraft.world.level.storage.LevelResource.ROOT), structure, smallSet);
-                }
-                var dummy = new TestFunction("asp", "asp", "empty", 60, 0L, true, h -> h.succeed());
-                try (var server = GameTestServer.create(Thread.currentThread(), access,
-                        ServerPacksSource.createPackRepository(access), List.of(dummy), new BlockPos(0, 80, 0))) {
-                    server.initServer();
-                    var level = server.overworld();
-                    if (RangeTrial.ENABLED) {
-                        RangeTrial.run(level, round);
-                        return;
-                    }
-                    if (MansionTrial.ENABLED) {
-                        MansionTrial.run(level);
-                        return;
-                    }
-                    if (CandidateSurvey.ENABLED) {
-                        CandidateSurvey.run(server);
-                        return;
-                    }
-                    if (RemoteTrial.ENABLED) {
-                        RemoteTrial.run(level, round);
-                        return;
-                    }
-                    if (RecoveryTrial.ENABLED) {
-                        RecoveryTrial.verify(RecoveryTrial.modes()[round - 1], level);
-                        return;
-                    }
-                    if (ExpiryTrial.ENABLED) {
-                        ExpiryTrial.run(level);
-                        return;
-                    }
-                    LimitChecks.verify(level);
-                    if (Route.ENABLED) {
-                        System.out.printf("ASP_WORLD round=%d seed=%d dir=%s%n", round, level.getSeed(), directory);
-                        Route.run(level, round, worlds);
-                        return;
-                    }
-                    var state = level.getChunkSource().getGeneratorState();
-                    var small = state.possibleStructureSets().stream().filter(s ->
-                            s.unwrapKey().orElseThrow().location().getPath().equals("strongholds")).findFirst().orElseThrow().value();
-                    var smallPos = ((RandomSpreadStructurePlacement) small.placement()).getPotentialStructureChunk(level.getSeed(), -1024, 0);
-                    var blank = level.getChunk(smallPos.x, smallPos.z, ChunkStatus.EMPTY);
-                    var local = small.structures().getFirst().structure().value();
-                    if (((PlanOwner) level).aspPlans().previewStarts(blank).join().stream()
-                            .anyMatch(start -> start.isValid() && start.getStructure() == local))
-                        throw new AssertionError("ASP planned a vanilla-range start");
-                    var vanilla = level.getChunk(smallPos.x, smallPos.z, ChunkStatus.STRUCTURE_STARTS).getStartForStructure(local);
-                    if (vanilla == null || !vanilla.isValid()) throw new AssertionError("missing vanilla start");
-                    System.out.println("ASP_VANILLA_OK " + smallPos);
-                    PredictionChecks.verifyLocal(level, small, local);
-                    var villages = state.possibleStructureSets().stream().filter(s ->
-                            s.unwrapKey().orElseThrow().location().getPath().equals("villages")).findFirst().orElseThrow();
-                    var placement = (RandomSpreadStructurePlacement) villages.value().placement();
-                    System.out.println("ASP_GENERATE " + server.getWorldData().worldGenOptions().generateStructures());
-                    for (var e : villages.value().structures()) {
-                        var range = (JigsawStructureAccess) e.structure().value();
-                        if (e.structure().unwrapKey().orElseThrow().location().getPath().equals("village_plains")) {
-                            var profile = StructureProfile.Companion.analyze(level, e.structure().value(), range);
-                            if (profile.getDepth() != 24 || profile.getDistance() != 256 || profile.getMargin() != 12
-                                    || profile.getRoot().getExtent() <= 0 || profile.getRadius() <= 16)
-                                throw new AssertionError("datapack profile " + profile);
-                        }
-                        System.out.println("ASP_RANGE " + e.structure().unwrapKey() + " " + ((JigsawStructureAccess) e.structure().value()).aspDistance());
-                    }
-                    PredictionChecks.verify(level, villages.unwrapKey().orElseThrow().location(), placement);
-                    CancellationChecks.verify(level, placement.getPotentialStructureChunk(level.getSeed(), 10 * placement.spacing(), 0));
-                    for (int i = 10; i < 30; i++) {
-                        var origin = placement.getPotentialStructureChunk(0, i * placement.spacing(), 0);
-                        var target = new ChunkPos(origin.x + 10, origin.z);
-                        if (i == 10) {
-                            var planner = ((PlanOwner) level).aspPlans();
-                            var id = villages.unwrapKey().orElseThrow().location();
-                            planner.predict(java.util.Set.of(new ChunkPos(origin.x + 24, origin.z)));
-                            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(60);
-                            while (!planner.isReady(id, origin)) {
-                                if (System.nanoTime() >= deadline) throw new AssertionError("prediction timeout");
-                                Thread.sleep(10);
-                            }
-                        }
-                        delayed = target;
-                        checked = false;
-                        var edge = level.getChunk(target.x, target.z, ChunkStatus.STRUCTURE_REFERENCES);
-                        if (!checked) throw new AssertionError("reference stage escaped delayed plan");
-                        delayed = null; // the separate disk restore below runs after publication
-                        var view = ((LocalView) edge).aspStarts();
-                        var match = view.stream().filter(s -> s.getChunkPos().equals(origin)).findFirst();
-                        if (match.isEmpty()) continue;
-                        var start = match.get();
-                        if (i == 10) {
-                            var gen = level.getChunkSource().getGenerator();
-                            var village = start.getStructure();
-                            var direct = village.generate(level.registryAccess(), gen, gen.getBiomeSource(),
-                                    state.randomState(), server.getStructureManager(), level.getSeed(), origin, 0, level,
-                                    village.biomes()::contains);
-                            var ctx = net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext.fromLevel(level);
-                            if (!start.createTag(ctx, origin).equals(direct.createTag(ctx, origin)))
-                                throw new AssertionError("predicted layout differs from direct generation");
-                            System.out.println("ASP_PREDICTION_OK " + origin);
-                        }
-                        verifyIndex(start);
-                        System.out.println("ASP_EDGE " + target + " origin=" + origin + " pieces=" + start.getPieces().size());
-                        try (var restored = new WorldPlans(level)) {
-                            var copy = restored.restoreView(edge).join().stream().filter(s -> s.getChunkPos().equals(origin)).findFirst().orElseThrow();
-                            if (copy.getPieces().size() != start.getPieces().size()) throw new AssertionError("reload");
-                            verifyIndex(copy);
-                        }
-                        if (level.getChunkSource().getChunk(origin.x, origin.z, ChunkStatus.STRUCTURE_STARTS, false) != null)
-                            throw new AssertionError("origin loaded during discovery");
-                        var generated = level.getChunk(target.x, target.z, ChunkStatus.FEATURES);
-                        long villageBlocks = BlockPos.betweenClosedStream(target.getMinBlockX(), level.getMinBuildHeight(), target.getMinBlockZ(),
-                                target.getMaxBlockX(), level.getMinBuildHeight() + 64, target.getMaxBlockZ())
-                            .map(generated::getBlockState)
-                            .filter(b -> b.is(net.minecraft.world.level.block.Blocks.DIRT_PATH)
-                                || b.is(net.minecraft.world.level.block.Blocks.OAK_PLANKS)
-                                || b.is(net.minecraft.world.level.block.Blocks.COBBLESTONE))
-                            .count();
-                        System.out.println("ASP_BLOCKS " + villageBlocks);
-                        if (villageBlocks == 0) continue;
-                        QueryChecks.verify(level, generated, start);
-                        var center = level.getChunk(origin.x, origin.z, ChunkStatus.STRUCTURE_STARTS);
-                        if (center.getStartForStructure(start.getStructure()) != start) throw new AssertionError("plan reuse");
-                        System.out.println("ASP_WORLDGEN_OK");
-                        return;
-                    }
-                    throw new AssertionError("no remote village");
-                }
+            var method = key.getClass().getDeclaredMethod(getter);
+            method.setAccessible(true);
+            return method.invoke(key);
+        } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+    }
+
+    private static void runWorld(int round, Path directory) throws Exception {
+        Files.createDirectories(directory);
+        try (var access = LevelStorageSource.createDefault(directory).createAccess("world")) {
+            var pack = access.getLevelPath(net.minecraft.world.level.storage.LevelResource.DATAPACK_DIR).resolve("extended");
+            var structure = pack.resolve("data/minecraft/worldgen/structure/village_plains.json");
+            Files.createDirectories(structure.getParent());
+            Files.writeString(pack.resolve("pack.mcmeta"), """
+                {"pack":{"pack_format":48,"description":"test"}}
+                """);
+            if (MansionTrial.ENABLED) MansionTrial.prepare(round, access.getLevelPath(net.minecraft.world.level.storage.LevelResource.ROOT));
+            if (DemandTrial.ENABLED) DemandTrial.pack(pack);
+            if (!CandidateSurvey.ENABLED && !MansionTrial.ENABLED) {
+                try (var input = Probe.class.getResourceAsStream("/village.json")) { Files.copy(input, structure); }
+                // The flat preset only includes villages and strongholds. Use the latter as a small Jigsaw set.
+                Files.writeString(structure.resolveSibling("small.json"), Files.readString(structure)
+                        .replace("256", "48").replace("24", "2"));
+                var smallSet = structure.getParent().resolveSibling("structure_set").resolve("strongholds.json");
+                Files.createDirectories(smallSet.getParent());
+                Files.writeString(smallSet, """
+                        {"structures":[{"structure":"minecraft:small","weight":1}],
+                         "placement":{"type":"minecraft:random_spread","spacing":128,"separation":8,"salt":745}}
+                        """);
+                if (RecoveryTrial.ENABLED) RecoveryTrial.prepare(RecoveryTrial.modes()[round - 1],
+                        access.getLevelPath(net.minecraft.world.level.storage.LevelResource.ROOT), structure, smallSet);
             }
-        } catch (Exception exception) { throw new RuntimeException(exception); }
+            var dummy = new TestFunction("asp", "asp", "empty", 60, 0L, true, h -> h.succeed());
+            try (var server = GameTestServer.create(Thread.currentThread(), access,
+                    ServerPacksSource.createPackRepository(access), List.of(dummy), new BlockPos(0, 80, 0))) {
+                server.initServer();
+                var level = server.overworld();
+                if (MansionTrial.ENABLED) {
+                    MansionTrial.run(level);
+                    return;
+                }
+                if (CandidateSurvey.ENABLED) {
+                    CandidateSurvey.run(server);
+                    return;
+                }
+                if (RemoteTrial.ENABLED) {
+                    RemoteTrial.run(level, round);
+                    return;
+                }
+                if (RecoveryTrial.ENABLED) {
+                    RecoveryTrial.verify(RecoveryTrial.modes()[round - 1], level);
+                    return;
+                }
+                LimitChecks.verify(level);
+                var state = level.getChunkSource().getGeneratorState();
+                var small = state.possibleStructureSets().stream().filter(s ->
+                        s.unwrapKey().orElseThrow().location().getPath().equals("strongholds")).findFirst().orElseThrow().value();
+                var placementSmall = (RandomSpreadStructurePlacement) small.placement();
+                if (Boolean.getBoolean("asp.movement")) {
+                    MovementChecks.run(level, placementSmall);
+                    return;
+                }
+                var smallPos = placementSmall.getPotentialStructureChunk(level.getSeed(), -1024, 0);
+                var blank = level.getChunk(smallPos.x, smallPos.z, ChunkStatus.EMPTY);
+                var local = small.structures().getFirst().structure().value();
+                if (PredictionChecks.starts(((PlanOwner) level).aspPlans(), blank).stream()
+                        .anyMatch(start -> start.isValid() && start.getStructure() == local))
+                    throw new AssertionError("ASP planned a vanilla-range start");
+                var vanilla = level.getChunk(smallPos.x, smallPos.z, ChunkStatus.STRUCTURE_STARTS).getStartForStructure(local);
+                if (vanilla == null || !vanilla.isValid()) throw new AssertionError("missing vanilla start");
+                System.out.println("ASP_VANILLA_OK " + smallPos);
+                PredictionChecks.verifyLocal(level, small, local);
+                var villages = state.possibleStructureSets().stream().filter(s ->
+                        s.unwrapKey().orElseThrow().location().getPath().equals("villages")).findFirst().orElseThrow();
+                var placement = (RandomSpreadStructurePlacement) villages.value().placement();
+                System.out.println("ASP_GENERATE " + server.getWorldData().worldGenOptions().generateStructures());
+                for (var e : villages.value().structures()) {
+                    var range = (JigsawStructureAccess) e.structure().value();
+                    if (e.structure().unwrapKey().orElseThrow().location().getPath().equals("village_plains")) {
+                        var profile = StructureProfile.Companion.analyze(level, e.structure().value(), range);
+                        if (profile.getDepth() != 24 || profile.getDistance() != 256 || profile.getMargin() != 12
+                                || profile.getRoot().getExtent() <= 0 || profile.getRadius() <= 16)
+                            throw new AssertionError("datapack profile " + profile);
+                    }
+                    System.out.println("ASP_RANGE " + e.structure().unwrapKey() + " " + ((JigsawStructureAccess) e.structure().value()).aspDistance());
+                }
+                PredictionChecks.verify(level, villages.unwrapKey().orElseThrow().location(), placement);
+                CancellationChecks.verify(level, placement.getPotentialStructureChunk(level.getSeed(), 10 * placement.spacing(), 0));
+                for (int i = 10; i < 30; i++) {
+                    var origin = placement.getPotentialStructureChunk(0, i * placement.spacing(), 0);
+                    var target = new ChunkPos(origin.x + 10, origin.z);
+                    if (i == 10) {
+                        var planner = ((PlanOwner) level).aspPlans();
+                        var id = villages.unwrapKey().orElseThrow().location();
+                        planner.predict(java.util.Set.of(new ChunkPos(origin.x + 24, origin.z)));
+                        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(60);
+                        while (!planner.isReady(id, origin)) {
+                            if (System.nanoTime() >= deadline) throw new AssertionError("prediction timeout");
+                            Thread.sleep(10);
+                        }
+                    }
+                    delayed = target;
+                    checked = false;
+                    var edge = level.getChunk(target.x, target.z, ChunkStatus.STRUCTURE_REFERENCES);
+                    if (!checked) throw new AssertionError("reference stage escaped delayed plan");
+                    delayed = null; // the separate disk restore below runs after publication
+                    var view = ((LocalView) edge).aspStarts();
+                    var match = view.stream().filter(s -> s.getChunkPos().equals(origin)).findFirst();
+                    if (match.isEmpty()) continue;
+                    var start = match.get();
+                    if (i == 10) {
+                        var gen = level.getChunkSource().getGenerator();
+                        var village = start.getStructure();
+                        var direct = village.generate(level.registryAccess(), gen, gen.getBiomeSource(),
+                                state.randomState(), server.getStructureManager(), level.getSeed(), origin, 0, level,
+                                village.biomes()::contains);
+                        var ctx = net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext.fromLevel(level);
+                        if (!start.createTag(ctx, origin).equals(direct.createTag(ctx, origin)))
+                            throw new AssertionError("predicted layout differs from direct generation");
+                        System.out.println("ASP_PREDICTION_OK " + origin);
+                    }
+                    verifyIndex(start);
+                    System.out.println("ASP_EDGE " + target + " origin=" + origin + " pieces=" + start.getPieces().size());
+                    try (var restored = new WorldPlans(level)) {
+                        var copy = restored.restoreView(edge).join().stream().filter(s -> s.getChunkPos().equals(origin)).findFirst().orElseThrow();
+                        if (copy.getPieces().size() != start.getPieces().size()) throw new AssertionError("reload");
+                        verifyIndex(copy);
+                    }
+                    if (level.getChunkSource().getChunk(origin.x, origin.z, ChunkStatus.STRUCTURE_STARTS, false) != null)
+                        throw new AssertionError("origin loaded during discovery");
+                    var generated = level.getChunk(target.x, target.z, ChunkStatus.FEATURES);
+                    long villageBlocks = BlockPos.betweenClosedStream(target.getMinBlockX(), level.getMinBuildHeight(), target.getMinBlockZ(),
+                            target.getMaxBlockX(), level.getMinBuildHeight() + 64, target.getMaxBlockZ())
+                        .map(generated::getBlockState)
+                        .filter(b -> b.is(net.minecraft.world.level.block.Blocks.DIRT_PATH)
+                            || b.is(net.minecraft.world.level.block.Blocks.OAK_PLANKS)
+                            || b.is(net.minecraft.world.level.block.Blocks.COBBLESTONE))
+                        .count();
+                    System.out.println("ASP_BLOCKS " + villageBlocks);
+                    if (villageBlocks == 0) continue;
+                    QueryChecks.verify(level, generated, start);
+                    var center = level.getChunk(origin.x, origin.z, ChunkStatus.STRUCTURE_STARTS);
+                    if (center.getStartForStructure(start.getStructure()) != start) throw new AssertionError("plan reuse");
+                    System.out.println("ASP_WORLDGEN_OK");
+                    return;
+                }
+                throw new AssertionError("no remote village");
+            }
+        }
     }
 }

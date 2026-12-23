@@ -34,7 +34,7 @@ public final class DemandTrial {
     private final StringBuffer order = new StringBuffer();
     private volatile Deferred<?> submitted, prediction, claimed;
     private volatile boolean filtered, failed, checked;
-    private volatile long begin, end, prep;
+    private volatile boolean prepared;
     private volatile Object reserved;
 
     static void pack(Path root) throws Exception {
@@ -71,8 +71,8 @@ public final class DemandTrial {
     }
 
     private boolean matches(Object key) {
-        return key.getClass().getName().endsWith("WorldPlans$Key") && pos.equals(Route.read(key, "getPos"))
-                && MansionTrial.SET.equals(Route.read(key, "getId"));
+        return key.getClass().getName().endsWith("WorldPlans$Key") && pos.equals(Probe.read(key, "getPos"))
+                && MansionTrial.SET.equals(Probe.read(key, "getId"));
     }
 
     static void request(Object key, boolean demand, Deferred<?> task) {
@@ -90,8 +90,8 @@ public final class DemandTrial {
         if (t.scenario != Case.OUTSIDE) t.reserved = key;
         if (task != null) { t.release.countDown(); return task; }
         if (!t.required) return null;
-        var group = Route.read(key, "getGroup");
-        var placement = (RandomSpreadStructurePlacement)Route.read(group, "getPlacement");
+        var group = Probe.read(key, "getGroup");
+        var placement = (RandomSpreadStructurePlacement)Probe.read(group, "getPlacement");
         if (!placement.isStructureChunk(t.level.getChunkSource().getGeneratorState(), t.pos.x, t.pos.z)) return null;
         try {
             var request = WorldPlans.class.getDeclaredMethod("request", group.getClass(), ChunkPos.class, boolean.class);
@@ -105,7 +105,7 @@ public final class DemandTrial {
         if (t == null || !chunk.getPos().equals(t.pos)) return future;
         return future.thenApply(starts -> {
             t.filtered = ((OriginFilter)chunk).aspBlockedSets().contains(MansionTrial.SET);
-            t.prep = System.nanoTime();
+            t.prepared = true;
             return starts;
         });
     }
@@ -126,11 +126,10 @@ public final class DemandTrial {
             t.failed = true;
             throw new IllegalStateException("intentional mansion planning fault " + t.scenario);
         }
-        if (t.begin == 0) t.begin = System.nanoTime();
         if (t.reserved != null && !FallbackOwners.blocks(t.plans, t.reserved)) throw new AssertionError("early release");
         var id = t.level.registryAccess().registryOrThrow(Registries.STRUCTURE).getKey(structure);
         t.order.append(id.getPath().equals("reject") ? "R" : "M");
-        try { return original.get(); } finally { t.end = System.nanoTime(); }
+        return original.get();
     }
 
     private void check(int round) {
@@ -159,9 +158,7 @@ public final class DemandTrial {
             } else release.countDown();
             if (level.getChunkSource().getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS, false) != null)
                 throw new AssertionError("warm origin " + pos);
-            long start = System.nanoTime();
             var chunk = level.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS);
-            long finish = System.nanoTime();
             var mansion = level.registryAccess().registryOrThrow(Registries.STRUCTURE).get(ResourceLocation.withDefaultNamespace("mansion"));
             var layout = chunk.getStartForStructure(mansion);
             boolean valid = layout != null && layout.isValid();
@@ -176,7 +173,7 @@ public final class DemandTrial {
                 throw new AssertionError("missing completed reservation " + scenario);
             boolean submit = required && !outside && !promoted && !ready;
             boolean fault = before || promoted || (scenario == Case.FAIL_REQUIRED && required);
-            if (!checked || prep == 0 || (submitted != null) != submit || failed != fault ||
+            if (!checked || !prepared || (submitted != null) != submit || failed != fault ||
                     (claimed != null) != (promoted || ready) || ((promoted || ready) && claimed != prediction) ||
                     (fault && !(before || promoted ? prediction : submitted).isCancelled()) ||
                     valid != (!outside && !invalid) || filtered != (required && invalid) ||
@@ -186,9 +183,6 @@ public final class DemandTrial {
             var ref = baseline.get(pos);
             String expected = ref.order;
             if (!expected.equals(result.order) || !Objects.equals(ref.tag, tag)) throw new AssertionError("different " + scenario + " " + pos);
-            System.out.printf(Locale.ROOT, "ASP_DEMAND round=%d mode=%s case=%s pos=%d,%d order=%s filtered=%s totalMs=%.3f prepMs=%.3f genMs=%.3f%n",
-                    round, required ? "required" : "fallback", scenario, pos.x, pos.z, order, filtered,
-                    (finish-start)/1e6, (prep-start)/1e6, (end-begin)/1e6);
         } finally { release.countDown(); active = null; }
     }
 

@@ -58,8 +58,8 @@ public final class LocalMansions {
     }
 
     private boolean target(Object key) {
-        return key.getClass().getName().endsWith("WorldPlans$Key") && a.equals(Route.read(key, "getPos"))
-                && MansionTrial.SET.equals(Route.read(key, "getId"));
+        return key.getClass().getName().endsWith("WorldPlans$Key") && a.equals(Probe.read(key, "getPos"))
+                && MansionTrial.SET.equals(Probe.read(key, "getId"));
     }
 
     static void request(Object key, boolean demand, Deferred<?> task) {
@@ -83,7 +83,7 @@ public final class LocalMansions {
         if (t.mode != Mode.REQUIRED || task != null) return task;
         // Test only. The production Group type and request method are private.
         try {
-            var group = Route.read(key, "getGroup");
+            var group = Probe.read(key, "getGroup");
             var request = WorldPlans.class.getDeclaredMethod("request", group.getClass(), ChunkPos.class, boolean.class);
             request.setAccessible(true);
             return (Deferred<?>)request.invoke(t.plans, group, t.a, true);

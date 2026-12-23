@@ -1,11 +1,13 @@
 on:
   push:
+    branches: [ '**' ]
+    tags-ignore: [ '[0-9]+.[0-9]+.[0-9]+' ]
 jobs:
   build:
-    name: Dependencies
+    name: Build and verify
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v5

@@ -10,7 +10,7 @@ abstract class EnableStructures {
     @com.llamalad7.mixinextras.injector.ModifyExpressionValue(method = "lambda$create$1", require = 1,
             at = @At(value = "FIELD", target = "Lnet/minecraft/world/level/levelgen/presets/WorldPresets;FLAT:Lnet/minecraft/resources/ResourceKey;"))
     private static net.minecraft.resources.ResourceKey<?> terrain(net.minecraft.resources.ResourceKey<?> preset) {
-        return test.ExpiryTrial.ENABLED || Boolean.getBoolean("asp.noiseRoute")
+        return Boolean.getBoolean("asp.normalTerrain")
                 ? net.minecraft.world.level.levelgen.presets.WorldPresets.NORMAL : preset;
     }
 
