@@ -18,7 +18,8 @@ public final class RecoveryTrial {
     public static final boolean MIXED = Boolean.getBoolean("asp.mixedTrial");
     public static final boolean ENABLED = MIXED || Boolean.getBoolean("asp.recoveryTrial");
     enum Mode {
-        SOURCE, BAD_DIRECTORY, BAD_DIRECTORY_FIRST, BAD_SIBLING, BAD_SIBLING_FIRST,
+        SOURCE, CHANGED_PLACEMENT, CHANGED_PLACEMENT_FIRST,
+        BAD_DIRECTORY, BAD_DIRECTORY_FIRST, BAD_SIBLING, BAD_SIBLING_FIRST,
         INTACT, TRUNCATED, MISSING_TEMPLATE, SHRUNK,
         INTACT_FIRST, TRUNCATED_FIRST, MISSING_TEMPLATE_FIRST,
         NO_MANIFEST, NO_MANIFEST_FIRST, WRONG_SET, WRONG_SET_FIRST, BROKEN_NAME, BROKEN_NAME_FIRST,
@@ -72,6 +73,13 @@ public final class RecoveryTrial {
                  "placement":{"type":"minecraft:random_spread","spacing":34,"separation":8,"salt":10387312}}
                 """);
         if (mode == Mode.FAILED_PROFILE) return;
+        if (mode.fixture() == Mode.CHANGED_PLACEMENT) {
+            Files.writeString(smallSet.resolveSibling("villages.json"), """
+                    {"structures":[{"structure":"minecraft:village_plains","weight":1}],
+                     "placement":{"type":"minecraft:concentric_rings","distance":8,"spread":1,"count":1,
+                     "salt":0,"preferred_biomes":"#minecraft:stronghold_biased_to"}}
+                    """);
+        }
         if (mode == Mode.REPLACEMENT_ONLY || mode.fixture() == Mode.REMOVED) {
             // Keep village_plains registered for deserialization, but remove it from villages.
             Files.copy(structure.resolveSibling("small.json"), structure.resolveSibling("replacement.json"));
@@ -144,7 +152,14 @@ public final class RecoveryTrial {
                 .get(ResourceLocation.withDefaultNamespace("village_plains"));
         var profile = StructureProfile.Companion.analyze(level, village, (JigsawStructureAccess) village);
         if ((profile.getRadius() <= 8) != mode.shrunk()) throw new AssertionError(profile);
-        if (failProfile) {
+        if (mode.fixture() == Mode.CHANGED_PLACEMENT) {
+            var set = level.registryAccess().registryOrThrow(Registries.STRUCTURE_SET)
+                    .get(ResourceLocation.withDefaultNamespace("villages"));
+            if (!(set.placement() instanceof net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStructurePlacement)
+                || set.placement().isStructureChunk(level.getChunkSource().getGeneratorState(), ORIGIN.x, ORIGIN.z))
+                throw new AssertionError("old origin still eligible");
+        }
+        if (failProfile || mode.fixture() == Mode.CHANGED_PLACEMENT) {
             var plans = ((PlanOwner) level).aspPlans();
             var groups = (java.util.Map<?, ?>) Probe.read(plans, "getPredictedGroups");
             if (groups.containsKey(ResourceLocation.withDefaultNamespace("villages"))
@@ -234,6 +249,7 @@ public final class RecoveryTrial {
         if (mode.fixture() == Mode.INTACT || mode == Mode.SHRUNK || mode.fixture() == Mode.MIXED_SAVE
                 || mode.fixture() == Mode.REMOVED || mode.fixture() == Mode.NO_MANIFEST
                 || mode.fixture() == Mode.FAILED_SAVE || mode.fixture() == Mode.BAD_SIBLING
+                || mode.fixture() == Mode.CHANGED_PLACEMENT
                 || mode.fixture() == Mode.WRONG_SET || mode.fixture() == Mode.BROKEN_NAME) {
             if (local != pieces || center != remote || blocks != baseline) throw new AssertionError("lost saved layout");
         } else {

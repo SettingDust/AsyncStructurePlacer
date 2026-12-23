@@ -45,6 +45,17 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
         val paths = ConcurrentHashMap<Origin, Path>()
         val blocked = mutableSetOf<Origin>()
         val unidentified = mutableSetOf<ResourceLocation>()
+        val savedSets = ConcurrentHashMap<ChunkPos, List<ResourceLocation>>()
+
+        fun record(origin: Origin) {
+            savedSets.compute(origin.pos) { _, ids ->
+                when {
+                    ids == null -> listOf(origin.id)
+                    origin.id in ids -> ids
+                    else -> ids + origin.id
+                }
+            }
+        }
         private val regions = ConcurrentHashMap<Long, MutableSet<Entry>>()
 
         fun add(entry: Entry, path: Path) {
@@ -52,6 +63,7 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
                 regions.computeIfAbsent(ChunkPos.asLong(x, z)) { ConcurrentHashMap.newKeySet() }.add(entry)
             }
             paths[entry.origin] = path
+            record(entry.origin)
         }
 
         fun at(pos: ChunkPos) = regions[ChunkPos.asLong(pos.regionX, pos.regionZ)].orEmpty()
@@ -128,10 +140,12 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
                 }
             }
         }
+        result.blocked.forEach(result::record)
         result
     }
 
     suspend fun at(pos: ChunkPos) = index.await().at(pos)
+    suspend fun savedSetsAt(pos: ChunkPos) = index.await().savedSets[pos].orEmpty()
     suspend fun unidentifiedSets(): Set<ResourceLocation> = index.await().unidentified
 
     suspend fun exists(id: ResourceLocation, pos: ChunkPos): Boolean {

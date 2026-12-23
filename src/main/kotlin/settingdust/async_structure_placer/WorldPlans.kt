@@ -10,6 +10,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import net.minecraft.world.level.levelgen.structure.structures.JigsawStructure
 import net.minecraft.resources.ResourceLocation
+import net.minecraft.core.registries.Registries
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.chunk.ChunkAccess
@@ -84,7 +85,19 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     private val predictedGroups get() = catalog.predicted
     private inner class Catalog {
         val groups by lazy { analyzeGroups() }
-        val byId by lazy { groups.associateBy { it.id } }
+        private val byId by lazy { groups.associateBy { it.id } }
+        // Storage already resolved these IDs against the registry, independently of placement.
+        private val restored = java.util.concurrent.ConcurrentHashMap<ResourceLocation, Group>()
+        fun savedGroup(id: ResourceLocation) = byId[id] ?: restored.computeIfAbsent(id) {
+            val set = level.registryAccess().registryOrThrow(Registries.STRUCTURE_SET).getOptional(it).orElseThrow()
+            Group(it, set, null, emptyList(), canPredict = false)
+        }
+
+        fun atOrigin(saved: List<ResourceLocation>): List<Group> {
+            if (saved.isEmpty()) return groups
+            val extra = saved.filterNot { it in byId }.map(::savedGroup)
+            return if (extra.isEmpty()) groups else groups + extra
+        }
         val predicted by lazy { groups.filter { it.canPredict }.associateBy { it.id } }
     }
     @Volatile private var catalog = Catalog()
@@ -119,7 +132,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     private fun rankedTargets(player: ChunkPos, eligible: Collection<Group>): Iterator<Key> {
         val distances = mutableMapOf<Key, Int>()
         for (group in eligible) {
-            origins.forEach(group.placement, player, group.radius + PLANNING_RADIUS) { pos, distance ->
+            origins.forEach(group.placement ?: continue, player, group.radius + PLANNING_RADIUS) { pos, distance ->
                 distances[Key(group, pos)] = distance - group.radius
             }
         }
@@ -142,7 +155,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
 
     private class Group(
         val id: ResourceLocation, val set: StructureSet,
-        val placement: RandomSpreadStructurePlacement, profiles: List<StructureProfile>,
+        val placement: RandomSpreadStructurePlacement?, profiles: List<StructureProfile>,
         val canPredict: Boolean
     ) {
         // Local-only sets have no Jigsaw profile and use the fixed prediction range.
@@ -241,9 +254,9 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         val pos = chunk.pos
         val existing = chunk.allStarts.values.filter { it.isValid }.map { it.structure }.toSet()
         return cache.scope.future(queries) {
-            val results = snapshot.groups.mapNotNull { group ->
+            val results = snapshot.atOrigin(storage.savedSetsAt(pos)).mapNotNull { group ->
                 if (group.set.structures().any { it.structure().value() in existing }) return@mapNotNull null
-                val extended = group.requiresExtendedReferences && origins.contains(group.placement, pos)
+                val extended = group.requiresExtendedReferences && group.placement != null && origins.contains(group.placement, pos)
                 // Saved layouts still own their origins after a datapack shrinks the set.
                 if (extended || storage.exists(group.id, pos)) {
                     async {
@@ -252,7 +265,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                 } else {
                     // A miss or failed local prediction leaves the normal vanilla attempt intact.
                     val key = Key(group, pos)
-                    val plan = if (group.canPredict && !group.requiresExtendedReferences &&
+                    val plan = if (group.canPredict && !group.requiresExtendedReferences && group.placement != null &&
                         origins.contains(group.placement, pos)) owners.take(key) else cache.claim(key)
                     if (plan == null) return@mapNotNull null
                     async {
@@ -280,12 +293,12 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         val candidates = linkedSetOf<Key>()
         for (origin in storage.at(target)) {
             if (target.getChessboardDistance(origin.pos) <= 8) continue
-            val group = snapshot.byId[origin.id] ?: continue
+            val group = snapshot.savedGroup(origin.id)
             candidates.add(Key(group, origin.pos))
         }
         if (discover) for (group in snapshot.groups) {
             if (!group.requiresExtendedReferences) continue
-            origins.forEach(group.placement, target, group.radius, minDistance = 9) { pos, _ ->
+            origins.forEach(group.placement ?: continue, target, group.radius, minDistance = 9) { pos, _ ->
                 candidates.add(Key(group, pos))
             }
         }
