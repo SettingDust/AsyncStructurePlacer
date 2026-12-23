@@ -18,7 +18,8 @@ public final class RecoveryTrial {
     public static final boolean MIXED = Boolean.getBoolean("asp.mixedTrial");
     public static final boolean ENABLED = MIXED || Boolean.getBoolean("asp.recoveryTrial");
     enum Mode {
-        SOURCE, INTACT, TRUNCATED, MISSING_TEMPLATE, SHRUNK,
+        SOURCE, BAD_DIRECTORY, BAD_DIRECTORY_FIRST, BAD_SIBLING, BAD_SIBLING_FIRST,
+        INTACT, TRUNCATED, MISSING_TEMPLATE, SHRUNK,
         INTACT_FIRST, TRUNCATED_FIRST, MISSING_TEMPLATE_FIRST,
         NO_MANIFEST, NO_MANIFEST_FIRST, WRONG_SET, WRONG_SET_FIRST, BROKEN_NAME, BROKEN_NAME_FIRST,
         BROKEN_BOTH, BROKEN_BOTH_FIRST, DUPLICATE, DUPLICATE_FIRST,
@@ -98,6 +99,16 @@ public final class RecoveryTrial {
         }
         var file = fixturePath(world.resolve(ROOT), mode);
         Files.createDirectories(file.getParent());
+        // A regular file in place of a directory fails even when the test runs as administrator.
+        if (mode.fixture() == Mode.BAD_DIRECTORY) {
+            Files.writeString(file, "not a directory", StandardOpenOption.CREATE_NEW);
+            return;
+        }
+        if (mode.fixture() == Mode.BAD_SIBLING) {
+            var hash = com.google.common.hash.Hashing.murmur3_128()
+                    .hashString("minecraft:strongholds", java.nio.charset.StandardCharsets.UTF_8);
+            Files.writeString(file.getParent().resolveSibling(hash.toString()), "not a directory", StandardOpenOption.CREATE_NEW);
+        }
         var manifest = file.resolveSibling("set.txt");
         if (mode.fixture() == Mode.WRONG_SET) Files.writeString(manifest, "minecraft:strongholds");
         else if (mode.fixture() != Mode.NO_MANIFEST) Files.copy(source.resolveSibling("set.txt"), manifest);
@@ -120,6 +131,7 @@ public final class RecoveryTrial {
     private static Path fixturePath(Path root, Mode mode) {
         var path = root.resolve(relative);
         return switch (mode.fixture()) {
+            case BAD_DIRECTORY -> path.getParent();
             case BROKEN_NAME, UNIDENTIFIED -> path.resolveSibling("unknown.nbt");
             case BROKEN_BOTH -> path.resolveSibling("346.5.bad.nbt");
             default -> path;
@@ -198,7 +210,9 @@ public final class RecoveryTrial {
         var small = level.registryAccess().registryOrThrow(Registries.STRUCTURE)
                 .get(ResourceLocation.withDefaultNamespace("small"));
         var sibling = origin.getStartForStructure(small);
-        if (sibling == null || !sibling.isValid()) throw new AssertionError("unrelated set suppressed");
+        if (mode.fixture() == Mode.BAD_SIBLING) {
+            if (sibling != null && sibling.isValid()) throw new AssertionError("unreadable set generated");
+        } else if (sibling == null || !sibling.isValid()) throw new AssertionError("unrelated set suppressed");
         int local = center != null && center.isValid() ? center.getPieces().size() : 0;
         System.out.printf("ASP_RECOVERY mode=%s radius=%d remote=%d query=%d blocks=%d local=%d shared=%s%n",
                 mode, profile.getRadius(), remote == null ? 0 : remote.getPieces().size(), query.size(), blocks, local,
@@ -219,7 +233,7 @@ public final class RecoveryTrial {
         }
         if (mode.fixture() == Mode.INTACT || mode == Mode.SHRUNK || mode.fixture() == Mode.MIXED_SAVE
                 || mode.fixture() == Mode.REMOVED || mode.fixture() == Mode.NO_MANIFEST
-                || mode.fixture() == Mode.FAILED_SAVE
+                || mode.fixture() == Mode.FAILED_SAVE || mode.fixture() == Mode.BAD_SIBLING
                 || mode.fixture() == Mode.WRONG_SET || mode.fixture() == Mode.BROKEN_NAME) {
             if (local != pieces || center != remote || blocks != baseline) throw new AssertionError("lost saved layout");
         } else {

@@ -15,6 +15,8 @@ import net.minecraft.core.BlockPos
 import net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece
 import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext
 import net.minecraft.world.level.storage.LevelResource
+import java.io.IOException
+import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.CoroutineScope
@@ -39,7 +41,6 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
         fun covers(p: ChunkPos) = p.x in x0..x1 && p.z in z0..z1
     }
     // Well-formed filenames keep the ordinary startup path free of layout deserialization.
-    // Bounds live in the filename so reopening a dimension never deserializes every layout.
     private class Index {
         val paths = ConcurrentHashMap<Origin, Path>()
         val blocked = mutableSetOf<Origin>()
@@ -106,17 +107,24 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
                     log.warn("[ASP] No unique registered structure set for {}", dir)
                     return@forEach
                 }
+                // Finish enumeration before indexing so a late I/O error cannot hide duplicates.
+                val files = try {
+                    Files.newDirectoryStream(dir, "*.nbt").use { it.toList() }
+                } catch (error: Exception) {
+                    if (error !is IOException && error !is DirectoryIteratorException) throw error
+                    result.unidentified.add(id)
+                    log.warn("[ASP] Cannot scan {}. Blocking new layouts for {} in {}", dir, id, level.dimension().location(), error)
+                    return@forEach
+                }
                 val manifest = dir.resolve("set.txt")
-                val declared = try { Files.readString(manifest) } catch (_: java.io.IOException) { null }
+                val declared = try { Files.readString(manifest) } catch (_: IOException) { null }
                 if (declared != id.toString()) log.warn("[ASP] Invalid or missing {}. Using directory identity {}", manifest, id)
-                Files.newDirectoryStream(dir, "*.nbt").use { files ->
-                    for (file in files) {
-                        val entry = parseEntry(id, file) ?: recoverEntry(id, file, result) ?: continue
-                        if (result.paths.containsKey(entry.origin)) {
-                            result.blocked.add(entry.origin)
-                            log.warn("[ASP] Duplicate layouts for {}. Skipping both files", entry.origin)
-                        } else result.add(entry, file)
-                    }
+                for (file in files) {
+                    val entry = parseEntry(id, file) ?: recoverEntry(id, file, result) ?: continue
+                    if (result.paths.containsKey(entry.origin)) {
+                        result.blocked.add(entry.origin)
+                        log.warn("[ASP] Duplicate layouts for {}. Skipping both files", entry.origin)
+                    } else result.add(entry, file)
                 }
             }
         }
