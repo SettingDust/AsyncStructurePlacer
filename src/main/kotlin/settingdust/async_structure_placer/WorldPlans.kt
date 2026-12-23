@@ -258,8 +258,9 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                     }
                 }
             }.awaitAll()
-            val blocked = results.mapNotNull { it.blockedSet }
-            (chunk as OriginFilter).aspBlockSets(blocked.toSet())
+            // Unknown origins block vanilla fallback without creating a cache entry for every chunk.
+            val blocked = storage.unidentifiedSets() + results.mapNotNull { it.blockedSet }
+            (chunk as OriginFilter).aspBlockSets(blocked)
             results.map { it.start }
         }
     }

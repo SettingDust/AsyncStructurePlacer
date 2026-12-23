@@ -3,6 +3,7 @@ package settingdust.async_structure_placer
 import com.google.common.hash.Hashing
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import net.minecraft.core.registries.Registries
 import net.minecraft.nbt.NbtAccounter
 import net.minecraft.nbt.NbtIo
 import net.minecraft.resources.ResourceLocation
@@ -37,10 +38,12 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
         val name get() = "${origin.pos.x}.${origin.pos.z}.$x0.$z0.$x1.$z1.nbt"
         fun covers(p: ChunkPos) = p.x in x0..x1 && p.z in z0..z1
     }
-
+    // Well-formed filenames keep the ordinary startup path free of layout deserialization.
     // Bounds live in the filename so reopening a dimension never deserializes every layout.
     private class Index {
         val paths = ConcurrentHashMap<Origin, Path>()
+        val blocked = mutableSetOf<Origin>()
+        val unidentified = mutableSetOf<ResourceLocation>()
         private val regions = ConcurrentHashMap<Long, MutableSet<Entry>>()
 
         fun add(entry: Entry, path: Path) {
@@ -55,26 +58,64 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
             .sortedWith(compareBy({ it.id }, { it.pos.x }, { it.pos.z }))
     }
 
+    private fun directory(id: ResourceLocation) =
+        root.resolve(Hashing.murmur3_128().hashString(id.toString(), Charsets.UTF_8).toString())
+
+    private fun parseEntry(id: ResourceLocation, file: Path): Entry? {
+        val parts = file.fileName.toString().removeSuffix(".nbt").split('.')
+        if (parts.size != 6) return null
+        val n = parts.map { it.toIntOrNull() ?: return null }
+        if (n[4].toLong() - n[2] !in 0L..4096L || n[5].toLong() - n[3] !in 0L..4096L) return null
+        return Entry(Origin(id, ChunkPos(n[0], n[1])), n[2], n[3], n[4], n[5])
+    }
+
+    // Only malformed names require opening NBT during discovery. Never rewrite the evidence.
+    private fun recoverEntry(id: ResourceLocation, file: Path, result: Index): Entry? {
+        val parts = file.fileName.toString().removeSuffix(".nbt").split('.', limit = 3)
+        val x = parts.first().toIntOrNull()
+        val z = parts.getOrNull(1)?.toIntOrNull()
+        var origin = if (x != null && z != null) Origin(id, ChunkPos(x, z)) else null
+        try {
+            val tag = NbtIo.readCompressed(file, NbtAccounter.unlimitedHeap())
+            require(tag.contains("ChunkX", 3) && tag.contains("ChunkZ", 3))
+            val saved = Origin(id, ChunkPos(tag.getInt("ChunkX"), tag.getInt("ChunkZ")))
+            origin = saved
+            val box = decode(tag, saved.pos).boundingBox
+            val entry = Entry(saved, box.minX() shr 4, box.minZ() shr 4, box.maxX() shr 4, box.maxZ() shr 4)
+            require(entry.x1.toLong() - entry.x0 in 0L..4096L && entry.z1.toLong() - entry.z0 in 0L..4096L)
+            log.warn("[ASP] Recovered layout index from {} for {}", file, saved)
+            return entry
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (origin != null) result.blocked.add(origin) else result.unidentified.add(id)
+            log.warn("[ASP] Cannot recover {}. Blocking new layouts for {}", file, origin ?: id, error)
+            return null
+        }
+    }
+
     private val index = scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
         val result = Index()
-        if (Files.isDirectory(root)) Files.list(root).use { dirs ->
-            dirs.filter { Files.isRegularFile(it.resolve("set.txt")) }.forEach { dir ->
-                val id = try {
-                    ResourceLocation.parse(Files.readString(dir.resolve("set.txt")))
-                } catch (error: Exception) {
-                    log.warn("[ASP] Skipping unreadable layout directory {}", dir, error)
+        if (Files.notExists(root)) return@async result
+        val sets = level.registryAccess().registryOrThrow(Registries.STRUCTURE_SET).keySet().groupBy(::directory)
+        Files.list(root).use { dirs ->
+            dirs.forEach { dir ->
+                val id = sets[dir]?.singleOrNull()
+                if (id == null) {
+                    sets[dir]?.let { result.unidentified.addAll(it) }
+                    log.warn("[ASP] No unique registered structure set for {}", dir)
                     return@forEach
                 }
+                val manifest = dir.resolve("set.txt")
+                val declared = try { Files.readString(manifest) } catch (_: java.io.IOException) { null }
+                if (declared != id.toString()) log.warn("[ASP] Invalid or missing {}. Using directory identity {}", manifest, id)
                 Files.newDirectoryStream(dir, "*.nbt").use { files ->
                     for (file in files) {
-                        val n = file.fileName.toString().removeSuffix(".nbt").split('.').map { it.toIntOrNull() }
-                            .let { values -> if (values.any { it == null }) emptyList() else values.filterNotNull() }
-                        if (n.size != 6 || n[4].toLong() - n[2] !in 0L..4096L || n[5].toLong() - n[3] !in 0L..4096L) {
-                            log.warn("[ASP] Skipping malformed layout path {}", file)
-                            continue
-                        }
-                        val origin = Origin(id, ChunkPos(n[0], n[1]))
-                        result.add(Entry(origin, n[2], n[3], n[4], n[5]), file)
+                        val entry = parseEntry(id, file) ?: recoverEntry(id, file, result) ?: continue
+                        if (result.paths.containsKey(entry.origin)) {
+                            result.blocked.add(entry.origin)
+                            log.warn("[ASP] Duplicate layouts for {}. Skipping both files", entry.origin)
+                        } else result.add(entry, file)
                     }
                 }
             }
@@ -83,26 +124,41 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
     }
 
     suspend fun at(pos: ChunkPos) = index.await().at(pos)
-    suspend fun exists(id: ResourceLocation, pos: ChunkPos) = index.await().paths.containsKey(Origin(id, pos))
+    suspend fun unidentifiedSets(): Set<ResourceLocation> = index.await().unidentified
+
+    suspend fun exists(id: ResourceLocation, pos: ChunkPos): Boolean {
+        val entries = index.await()
+        val origin = Origin(id, pos)
+        return entries.paths.containsKey(origin) || origin in entries.blocked
+    }
+
+    private fun decode(tag: net.minecraft.nbt.CompoundTag, pos: ChunkPos): StructureStart {
+        val start = requireNotNull(StructureStart.loadStaticStart(context, tag, level.seed))
+        val children = tag.getList("Children", 10)
+        require(start.isValid && start.chunkPos == pos && start.pieces.size == children.size)
+        // Vanilla reconstructs pool bounds from the template, losing the expansion hack’s extra height.
+        for ((i, piece) in start.pieces.withIndex()) {
+            if (piece !is PoolElementStructurePiece) continue
+            val bb = children.getCompound(i).getIntArray("BB")
+            require(bb.size == 6)
+            val box = piece.boundingBox
+            require(box.minX() == bb[0] && box.minY() == bb[1] && box.minZ() == bb[2] &&
+                box.maxX() == bb[3] && box.maxY() <= bb[4] && box.maxZ() == bb[5])
+            if (box.maxY() < bb[4]) box.encapsulate(BlockPos(bb[3], bb[4], bb[5]))
+        }
+        return start
+    }
 
     // Only a missing file permits a fresh layout. Keep read failures distinct from generation misses.
     suspend fun load(id: ResourceLocation, pos: ChunkPos): PlanResult? {
-        val path = index.await().paths[Origin(id, pos)] ?: return null
+        val entries = index.await()
+        val origin = Origin(id, pos)
+        if (origin in entries.blocked) return PlanResult(StructureStart.INVALID_START, id)
+        val path = entries.paths[origin] ?: return if (id in entries.unidentified)
+            PlanResult(StructureStart.INVALID_START, id) else null
         return try {
             val tag = withContext(Dispatchers.IO) { NbtIo.readCompressed(path, NbtAccounter.unlimitedHeap()) }
-            val start = requireNotNull(StructureStart.loadStaticStart(context, tag, level.seed))
-            val children = tag.getList("Children", 10)
-            require(start.isValid && start.chunkPos == pos && start.pieces.size == children.size)
-            // Vanilla reconstructs pool bounds from the template, losing the expansion hack’s extra height.
-            for ((i, piece) in start.pieces.withIndex()) {
-                if (piece !is PoolElementStructurePiece) continue
-                val bb = children.getCompound(i).getIntArray("BB")
-                require(bb.size == 6)
-                val box = piece.boundingBox
-                require(box.minX() == bb[0] && box.minY() == bb[1] && box.minZ() == bb[2] &&
-                    box.maxX() == bb[3] && box.maxY() <= bb[4] && box.maxZ() == bb[5])
-                if (box.maxY() < bb[4]) box.encapsulate(BlockPos(bb[3], bb[4], bb[5]))
-            }
+            val start = decode(tag, pos)
             // Vanilla cannot recognize an old start once it leaves the current set.
             PlanResult(start, blockedSet = id)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -126,7 +182,7 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
             val box = start.boundingBox
             val entry = Entry(origin, box.minX() shr 4, box.minZ() shr 4, box.maxX() shr 4, box.maxZ() shr 4)
             withContext(Dispatchers.IO) {
-                val dir = root.resolve(Hashing.murmur3_128().hashString(id.toString(), Charsets.UTF_8).toString())
+            val dir = directory(id)
                 Files.createDirectories(dir)
                 val manifest = dir.resolve("set.txt")
                 if (!Files.exists(manifest)) publish(manifest) { Files.writeString(it, id.toString()) }

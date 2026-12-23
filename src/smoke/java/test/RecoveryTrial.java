@@ -16,12 +16,17 @@ import settingdust.async_structure_placer.*;
 /** Each round owns a new GameTestServer and a fresh temporary save. */
 public final class RecoveryTrial {
     public static final boolean MIXED = Boolean.getBoolean("asp.mixedTrial");
-    static final boolean ENABLED = MIXED || Boolean.getBoolean("asp.recoveryTrial");
+    public static final boolean ENABLED = MIXED || Boolean.getBoolean("asp.recoveryTrial");
     enum Mode {
         SOURCE, INTACT, TRUNCATED, MISSING_TEMPLATE, SHRUNK,
         INTACT_FIRST, TRUNCATED_FIRST, MISSING_TEMPLATE_FIRST,
+        NO_MANIFEST, NO_MANIFEST_FIRST, WRONG_SET, WRONG_SET_FIRST, BROKEN_NAME, BROKEN_NAME_FIRST,
+        BROKEN_BOTH, BROKEN_BOTH_FIRST, DUPLICATE, DUPLICATE_FIRST,
+        UNIDENTIFIED, UNIDENTIFIED_FIRST,
         REJECT_FIRST_DRAW, VILLAGE_FIRST_DRAW, MIXED_SAVE, MIXED_SAVE_FIRST,
         REPLACEMENT_ONLY, REMOVED, REMOVED_FIRST;
+
+        boolean shrunk() { return this == SHRUNK || fixture() == BROKEN_NAME || fixture() == UNIDENTIFIED; }
 
         boolean originFirst() { return name().endsWith("_FIRST"); }
         Mode fixture() { return originFirst() ? valueOf(name().replace("_FIRST", "")) : this; }
@@ -74,16 +79,23 @@ public final class RecoveryTrial {
                     """.formatted(villageFirst ? 1 : 7, villageFirst ? 7 : 1));
             if (mode.fixture() != Mode.MIXED_SAVE) return;
         }
-        if (mode == Mode.SHRUNK) {
+        if (mode.shrunk()) {
             Files.writeString(structure, Files.readString(structure.resolveSibling("small.json")));
             Files.writeString(smallSet.resolveSibling("villages.json"), """
                     {"structures":[{"structure":"minecraft:village_plains","weight":1}],
                      "placement":{"type":"minecraft:random_spread","spacing":34,"separation":8,"salt":10387312}}
                     """);
         }
-        var file = world.resolve(ROOT).resolve(relative);
+        var file = fixturePath(world.resolve(ROOT), mode);
         Files.createDirectories(file.getParent());
-        Files.copy(source.resolveSibling("set.txt"), file.resolveSibling("set.txt"));
+        var manifest = file.resolveSibling("set.txt");
+        if (mode.fixture() == Mode.WRONG_SET) Files.writeString(manifest, "minecraft:strongholds");
+        else if (mode.fixture() != Mode.NO_MANIFEST) Files.copy(source.resolveSibling("set.txt"), manifest);
+        if (mode.fixture() == Mode.DUPLICATE) Files.copy(source, file.resolveSibling("346.5.0.0.1.1.nbt"));
+        if (mode.fixture() == Mode.BROKEN_BOTH || mode.fixture() == Mode.UNIDENTIFIED) {
+            Files.write(file, new byte[]{1, 2, 3});
+            return;
+        }
         if (mode.fixture() == Mode.TRUNCATED) {
             Files.write(file, Arrays.copyOf(Files.readAllBytes(source), 12), StandardOpenOption.CREATE_NEW);
         } else if (mode.fixture() == Mode.MISSING_TEMPLATE) {
@@ -95,12 +107,21 @@ public final class RecoveryTrial {
         } else Files.copy(source, file);
     }
 
+    private static Path fixturePath(Path root, Mode mode) {
+        var path = root.resolve(relative);
+        return switch (mode.fixture()) {
+            case BROKEN_NAME, UNIDENTIFIED -> path.resolveSibling("unknown.nbt");
+            case BROKEN_BOTH -> path.resolveSibling("346.5.bad.nbt");
+            default -> path;
+        };
+    }
+
     static void verify(Mode mode, ServerLevel level) throws Exception {
         var root = level.getServer().getWorldPath(LevelResource.ROOT).resolve(ROOT);
         var village = level.registryAccess().registryOrThrow(Registries.STRUCTURE)
                 .get(ResourceLocation.withDefaultNamespace("village_plains"));
         var profile = StructureProfile.Companion.analyze(level, village, (JigsawStructureAccess) village);
-        if ((profile.getRadius() <= 8) != (mode == Mode.SHRUNK)) throw new AssertionError(profile);
+        if ((profile.getRadius() <= 8) != mode.shrunk()) throw new AssertionError(profile);
         if (mode == Mode.REPLACEMENT_ONLY) {
             var origin = level.getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.STRUCTURE_STARTS);
             var replacement = level.registryAccess().registryOrThrow(Registries.STRUCTURE)
@@ -126,7 +147,8 @@ public final class RecoveryTrial {
             System.out.printf("ASP_MIXED mode=%s attempts=%s pieces=%d%n", mode, attempts, pieces);
             return;
         }
-        var before = mode == Mode.SOURCE ? null : Files.readAllBytes(root.resolve(relative));
+        var file = mode == Mode.SOURCE ? null : fixturePath(root, mode);
+        var before = file == null ? null : Files.readAllBytes(file);
         if (mode.originFirst()) level.getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.STRUCTURE_STARTS);
         var chunk = level.getChunk(EDGE.x, EDGE.z, ChunkStatus.STRUCTURE_REFERENCES);
         var remote = ((LocalView) chunk).aspStarts().stream().filter(s -> s.getStructure() == village
@@ -164,9 +186,13 @@ public final class RecoveryTrial {
         System.out.printf("ASP_RECOVERY mode=%s radius=%d remote=%d query=%d blocks=%d local=%d shared=%s%n",
                 mode, profile.getRadius(), remote == null ? 0 : remote.getPieces().size(), query.size(), blocks, local,
                 center != null && center == remote);
-        if (!Arrays.equals(before, Files.readAllBytes(root.resolve(relative)))) throw new AssertionError("save rewritten");
-        if (mode.fixture() == Mode.MIXED_SAVE && !attempts.isEmpty())
-            throw new AssertionError("regenerated saved mixed set " + attempts);
+        if (!Arrays.equals(before, Files.readAllBytes(file))) throw new AssertionError("save rewritten");
+        if (!attempts.isEmpty()) throw new AssertionError("regenerated saved set " + attempts);
+        var manifest = file.resolveSibling("set.txt");
+        if (mode.fixture() == Mode.WRONG_SET && !Files.readString(manifest).equals("minecraft:strongholds"))
+            throw new AssertionError("manifest overwritten");
+        if (mode.fixture() == Mode.BROKEN_NAME && Files.exists(root.resolve(relative)))
+            throw new AssertionError("saved a second copy");
         if (mode.fixture() == Mode.REMOVED) {
             var replacement = level.registryAccess().registryOrThrow(Registries.STRUCTURE)
                     .get(ResourceLocation.withDefaultNamespace("replacement"));
@@ -175,7 +201,8 @@ public final class RecoveryTrial {
                 throw new AssertionError("second start " + attempts + " pieces=" + (extra == null ? 0 : extra.getPieces().size()));
         }
         if (mode.fixture() == Mode.INTACT || mode == Mode.SHRUNK || mode.fixture() == Mode.MIXED_SAVE
-                || mode.fixture() == Mode.REMOVED) {
+                || mode.fixture() == Mode.REMOVED || mode.fixture() == Mode.NO_MANIFEST
+                || mode.fixture() == Mode.WRONG_SET || mode.fixture() == Mode.BROKEN_NAME) {
             if (local != pieces || center != remote || blocks != baseline) throw new AssertionError("lost saved layout");
         } else {
             if (remote != null || blocks != 0 || local != 0) throw new AssertionError("unreadable layout regenerated");
