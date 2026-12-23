@@ -12,6 +12,7 @@ public final class SmokeMixins implements IMixinConfigPlugin {
     @Override public List<String> getMixins() {
         var mixins = new ArrayList<String>();
         if (Boolean.getBoolean("asp.remoteTrial")) mixins.add("NoPrediction");
+        if (Boolean.getBoolean("asp.recoveryTrial")) mixins.add("FailProfile");
         mixins.addAll(List.of("DelayView", "ObserveLayout", "PauseExpansion"));
         if (Boolean.getBoolean("asp.mansionTrial"))
             mixins.addAll(List.of("MansionCatalog", "MansionFoundation", "MansionCache"));

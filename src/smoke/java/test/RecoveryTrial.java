@@ -23,6 +23,7 @@ public final class RecoveryTrial {
         NO_MANIFEST, NO_MANIFEST_FIRST, WRONG_SET, WRONG_SET_FIRST, BROKEN_NAME, BROKEN_NAME_FIRST,
         BROKEN_BOTH, BROKEN_BOTH_FIRST, DUPLICATE, DUPLICATE_FIRST,
         UNIDENTIFIED, UNIDENTIFIED_FIRST,
+        FAILED_PROFILE, FAILED_SAVE, FAILED_SAVE_FIRST,
         REJECT_FIRST_DRAW, VILLAGE_FIRST_DRAW, MIXED_SAVE, MIXED_SAVE_FIRST,
         REPLACEMENT_ONLY, REMOVED, REMOVED_FIRST;
 
@@ -37,6 +38,13 @@ public final class RecoveryTrial {
     private static int pieces;
     private static long baseline;
     private static final StringBuffer attempts = new StringBuffer();
+    private static volatile boolean failProfile;
+
+    public static void checkProfile(ServerLevel level, net.minecraft.world.level.levelgen.structure.Structure structure) {
+        if (failProfile && structure == level.registryAccess().registryOrThrow(Registries.STRUCTURE)
+                .get(ResourceLocation.withDefaultNamespace("village_plains")))
+            throw new IllegalStateException("smoke village profile failure");
+    }
 
     static Mode[] modes() {
         return MIXED ? new Mode[]{Mode.SOURCE, Mode.REJECT_FIRST_DRAW, Mode.VILLAGE_FIRST_DRAW,
@@ -55,12 +63,14 @@ public final class RecoveryTrial {
 
     static void prepare(Mode mode, Path world, Path structure, Path smallSet) throws Exception {
         attempts.setLength(0);
+        failProfile = mode == Mode.FAILED_PROFILE || mode.fixture() == Mode.FAILED_SAVE;
         if (mode == Mode.SOURCE) return;
         // Give a second, vanilla-range set exactly the same candidate origins.
         Files.writeString(smallSet, """
                 {"structures":[{"structure":"minecraft:small","weight":1}],
                  "placement":{"type":"minecraft:random_spread","spacing":34,"separation":8,"salt":10387312}}
                 """);
+        if (mode == Mode.FAILED_PROFILE) return;
         if (mode == Mode.REPLACEMENT_ONLY || mode.fixture() == Mode.REMOVED) {
             // Keep village_plains registered for deserialization, but remove it from villages.
             Files.copy(structure.resolveSibling("small.json"), structure.resolveSibling("replacement.json"));
@@ -122,6 +132,13 @@ public final class RecoveryTrial {
                 .get(ResourceLocation.withDefaultNamespace("village_plains"));
         var profile = StructureProfile.Companion.analyze(level, village, (JigsawStructureAccess) village);
         if ((profile.getRadius() <= 8) != mode.shrunk()) throw new AssertionError(profile);
+        if (failProfile) {
+            var plans = ((PlanOwner) level).aspPlans();
+            var groups = (java.util.Map<?, ?>) Probe.read(plans, "getPredictedGroups");
+            if (groups.containsKey(ResourceLocation.withDefaultNamespace("villages"))
+                    || !groups.containsKey(ResourceLocation.withDefaultNamespace("strongholds")))
+                throw new AssertionError("profile isolation " + groups.keySet());
+        }
         if (mode == Mode.REPLACEMENT_ONLY) {
             var origin = level.getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.STRUCTURE_STARTS);
             var replacement = level.registryAccess().registryOrThrow(Registries.STRUCTURE)
@@ -132,7 +149,7 @@ public final class RecoveryTrial {
             System.out.println("ASP_REPLACEMENT_OK pieces=" + start.getPieces().size());
             return;
         }
-        if (mode == Mode.REJECT_FIRST_DRAW || mode == Mode.VILLAGE_FIRST_DRAW) {
+        if (mode == Mode.REJECT_FIRST_DRAW || mode == Mode.VILLAGE_FIRST_DRAW || mode == Mode.FAILED_PROFILE) {
             var edge = level.getChunk(EDGE.x, EDGE.z, ChunkStatus.STRUCTURE_REFERENCES);
             if (!attempts.isEmpty() || ((LocalView)edge).aspStarts().stream().anyMatch(s -> s.getStructure() == village))
                 throw new AssertionError("mixed set planned remotely: " + attempts);
@@ -144,7 +161,7 @@ public final class RecoveryTrial {
             var context = net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext.fromLevel(level);
             if (!start.createTag(context, ORIGIN).equals(NbtIo.readCompressed(source, NbtAccounter.unlimitedHeap())))
                 throw new AssertionError("mixed layout differs from source");
-            System.out.printf("ASP_MIXED mode=%s attempts=%s pieces=%d%n", mode, attempts, pieces);
+            System.out.printf("ASP_FALLBACK mode=%s attempts=%s pieces=%d%n", mode, attempts, pieces);
             return;
         }
         var file = mode == Mode.SOURCE ? null : fixturePath(root, mode);
@@ -202,6 +219,7 @@ public final class RecoveryTrial {
         }
         if (mode.fixture() == Mode.INTACT || mode == Mode.SHRUNK || mode.fixture() == Mode.MIXED_SAVE
                 || mode.fixture() == Mode.REMOVED || mode.fixture() == Mode.NO_MANIFEST
+                || mode.fixture() == Mode.FAILED_SAVE
                 || mode.fixture() == Mode.WRONG_SET || mode.fixture() == Mode.BROKEN_NAME) {
             if (local != pieces || center != remote || blocks != baseline) throw new AssertionError("lost saved layout");
         } else {

@@ -163,9 +163,16 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             // A partial radius would run weighted selection for unsupported members too.
             // Keep the group for saved layouts, but only search when every member has bounds.
             val hasBounds = members.all { it.structure().value() is JigsawStructureAccess }
-            val profiles = if (hasBounds) members.map { it.structure().value().jigsawProfile(level) } else emptyList()
-            val canPredict = mansion || (jigsaw && hasBounds)
-            Group(id, set, placement, profiles, canPredict)
+            val profiles = try {
+                if (hasBounds) members.map { it.structure().value().jigsawProfile(level) } else emptyList()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                log.warn("[ASP] Failed to analyze set={} dimension={}. Only saved layouts will be used by ASP",
+                    id, dimension, error)
+                return@mapNotNull Group(id, set, placement, emptyList(), canPredict = false)
+            }
+            Group(id, set, placement, profiles, mansion || (jigsaw && hasBounds))
         }.also { sets ->
             log.debug("[ASP] planner active dimension={} sets={}", dimension, sets.size)
         }

@@ -49,14 +49,9 @@ internal data class StructureProfile(
                 val vanilla = element.javaClass in setOf(SinglePoolElement::class.java, LegacySinglePoolElement::class.java,
                     ListPoolElement::class.java, FeaturePoolElement::class.java)
                 if (!vanilla) estimated = true
-                try {
-                    for (rotation in Rotation.values()) {
-                        val box = element.getBoundingBox(level.structureManager, BlockPos.ZERO, rotation)
-                        bounds = bounds.union(RootBounds.of(box, range.aspNamedAnchor()))
-                    }
-                } catch (error: RuntimeException) {
-                    if (vanilla) throw error
-                    estimated = true
+                for (rotation in Rotation.values()) {
+                    val box = element.getBoundingBox(level.structureManager, BlockPos.ZERO, rotation)
+                    bounds = bounds.union(RootBounds.of(box, range.aspNamedAnchor()))
                 }
             }
             // Custom elements may have position-dependent boxes. Keep the old allowance as a floor.
