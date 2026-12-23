@@ -46,6 +46,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     companion object {
         private const val PLANNING_RADIUS = 64
         private const val MAX_TARGETS = 64
+        private const val FALLBACK_CHECKS_PER_SET = 4096
         private const val RETENTION_MARGIN = 8
         private val log = LoggerFactory.getLogger("async_structure_placer")
 
@@ -132,7 +133,8 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     private fun rankedTargets(player: ChunkPos, eligible: Collection<Group>): Iterator<Key> {
         val distances = mutableMapOf<Key, Int>()
         for (group in eligible) {
-            origins.forEach(group.placement ?: continue, player, group.radius + PLANNING_RADIUS) { pos, distance ->
+            origins.forEach(group.placement ?: continue, player, group.radius + PLANNING_RADIUS,
+                fallbackBudget = FALLBACK_CHECKS_PER_SET) { pos, distance ->
                 distances[Key(group, pos)] = distance - group.radius
             }
         }

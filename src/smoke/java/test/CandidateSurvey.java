@@ -5,7 +5,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.levelgen.structure.placement.*;
 
-/** Compare production grid enumeration with every coordinate, including negative cells. */
+/** Compare candidate enumeration with vanilla, including negative cells and non-grid placements. */
 final class CandidateSurvey {
     static final boolean ENABLED = Boolean.getBoolean("asp.candidateSurvey");
 
@@ -17,21 +17,25 @@ final class CandidateSurvey {
             var candidates = new settingdust.async_structure_placer.CandidateOrigins(state);
             int checked = 0;
             for (var holder : state.possibleStructureSets()) {
-                if (!(holder.value().placement() instanceof RandomSpreadStructurePlacement placement)) continue;
+                var placement = holder.value().placement();
                 checked++;
                 var center = new ChunkPos(-3, 7);
                 var expected = new ArrayList<ChunkPos>();
                 for (int x = center.x - 40; x <= center.x + 40; x++)
                     for (int z = center.z - 40; z <= center.z + 40; z++)
                         if (placement.isStructureChunk(state, x, z)) expected.add(new ChunkPos(x, z));
-                int spacing = placement.spacing();
-                expected.sort(Comparator.comparingInt((ChunkPos p) -> Math.floorDiv(p.x, spacing))
-                        .thenComparingInt(p -> Math.floorDiv(p.z, spacing)));
+                if (placement.getClass() == RandomSpreadStructurePlacement.class) {
+                    int spacing = ((RandomSpreadStructurePlacement) placement).spacing();
+                    expected.sort(Comparator.comparingInt((ChunkPos p) -> Math.floorDiv(p.x, spacing))
+                            .thenComparingInt(p -> Math.floorDiv(p.z, spacing)));
+                } else {
+                    expected.sort(Comparator.comparingInt(center::getChessboardDistance));
+                }
                 var id = holder.unwrapKey().orElseThrow().location();
                 int radius = 40;
                 for (int min : new int[] {0, 9}) {
                     var actual = new ArrayList<ChunkPos>();
-                    candidates.forEach(placement, center, radius, min, (pos, distance) -> {
+                    candidates.forEach(placement, center, radius, min, Integer.MAX_VALUE, (pos, distance) -> {
                         if (distance != center.getChessboardDistance(pos) || !candidates.contains(placement, pos))
                             throw new AssertionError(id + " invalid candidate " + pos);
                         actual.add(pos);
@@ -42,6 +46,28 @@ final class CandidateSurvey {
                 }
             }
             if (checked == 0) throw new AssertionError(level.dimension());
+            int[] checks = {0};
+            var custom = new RandomSpreadStructurePlacement(16, 4, RandomSpreadType.LINEAR, 42) {
+                @Override protected boolean isPlacementChunk(net.minecraft.world.level.chunk.ChunkGeneratorStructureState s, int x, int z) {
+                    checks[0]++;
+                    return true;
+                }
+            };
+            var center = new ChunkPos(-17, -2);
+            for (int min : new int[] {0, 9}) {
+                for (int budget : new int[] {0, 17, Integer.MAX_VALUE}) {
+                    checks[0] = 0;
+                    var seen = new HashSet<ChunkPos>();
+                    candidates.forEach(custom, center, 12, min, budget, (pos, distance) -> {
+                        if (distance != center.getChessboardDistance(pos) || distance < min || distance > 12
+                                || (budget == 17 && distance > Math.max(2, min)) || !seen.add(pos))
+                            throw new AssertionError("invalid custom candidate " + pos);
+                        return kotlin.Unit.INSTANCE;
+                    });
+                    int expected = Math.min(budget, 25 * 25 - (min == 0 ? 0 : 17 * 17));
+                    if (checks[0] != expected || seen.size() != expected) throw new AssertionError("custom coverage");
+                }
+            }
         }
         if (dimensions != 3) throw new AssertionError(dimensions);
         System.out.println("ASP_SURVEY_OK");
