@@ -70,6 +70,43 @@ final class CandidateSurvey {
             }
         }
         if (dimensions != 3) throw new AssertionError(dimensions);
+        checkIsolation(((settingdust.async_structure_placer.PlanOwner) server.overworld()).aspPlans());
         System.out.println("ASP_SURVEY_OK");
+    }
+
+    private static void checkIsolation(Object plans) {
+        try {
+            var groups = (Map<?, ?>) Probe.read(plans, "getPredictedGroups");
+            var healthy = groups.values().iterator().next();
+            var constructor = healthy.getClass().getDeclaredConstructors()[0];
+            constructor.setAccessible(true);
+            var rank = plans.getClass().getDeclaredMethod("rankedTargets", ChunkPos.class, Collection.class);
+            rank.setAccessible(true);
+            var center = new ChunkPos(-3, 7);
+            var expected = new ArrayList<>();
+            ((Iterator<?>) rank.invoke(plans, center, List.of(healthy))).forEachRemaining(expected::add);
+            if (expected.isEmpty()) throw new AssertionError("empty control");
+            int[] checks = {0};
+            var broken = new RandomSpreadStructurePlacement(16, 4, RandomSpreadType.LINEAR, 42) {
+                RuntimeException failure = new IllegalStateException("injected placement failure");
+                @Override protected boolean isPlacementChunk(net.minecraft.world.level.chunk.ChunkGeneratorStructureState s, int x, int z) {
+                    if (++checks[0] == 3) throw failure;
+                    return true;
+                }
+            };
+            var failed = constructor.newInstance(net.minecraft.resources.ResourceLocation.withDefaultNamespace("broken"),
+                    Probe.read(healthy, "getSet"), broken, List.of(), true);
+            var actual = new ArrayList<>();
+            ((Iterator<?>) rank.invoke(plans, center, List.of(failed, healthy))).forEachRemaining(actual::add);
+            if (checks[0] != 3 || !actual.equals(expected)) throw new AssertionError("prediction isolation");
+            checks[0] = 0;
+            broken.failure = new java.util.concurrent.CancellationException();
+            try {
+                rank.invoke(plans, center, List.of(healthy, failed));
+                throw new AssertionError("swallowed cancellation");
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                if (e.getCause() != broken.failure) throw e;
+            }
+        } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
     }
 }

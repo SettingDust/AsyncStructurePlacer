@@ -133,9 +133,19 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     private fun rankedTargets(player: ChunkPos, eligible: Collection<Group>): Iterator<Key> {
         val distances = mutableMapOf<Key, Int>()
         for (group in eligible) {
-            origins.forEach(group.placement ?: continue, player, group.radius + PLANNING_RADIUS,
-                fallbackBudget = FALLBACK_CHECKS_PER_SET) { pos, distance ->
-                distances[Key(group, pos)] = distance - group.radius
+            val placement = group.placement ?: continue
+            try {
+                origins.forEach(placement, player, group.radius + PLANNING_RADIUS,
+                    fallbackBudget = FALLBACK_CHECKS_PER_SET) { pos, distance ->
+                    distances[Key(group, pos)] = distance - group.radius
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                // A placement can fail after emitting candidates. Keep only complete scans.
+                distances.keys.removeIf { it.group === group }
+                log.warn("[ASP] Failed to enumerate predictions set={} dimension={} center={}",
+                    group.id, dimension, player, error)
             }
         }
         return distances.entries.sortedBy { it.value }.take(MAX_TARGETS).map { it.key }.iterator()
