@@ -14,8 +14,6 @@ import net.minecraft.world.level.levelgen.structure.Structure.GenerationStub
 import net.minecraft.world.level.levelgen.structure.pools.EmptyPoolElement
 import net.minecraft.world.level.levelgen.structure.pools.alias.PoolAliasLookup
 import net.minecraft.world.phys.AABB
-import net.minecraft.world.phys.shapes.BooleanOp
-import net.minecraft.world.phys.shapes.Shapes
 import java.util.Optional
 import java.util.function.Predicate
 
@@ -69,8 +67,7 @@ internal class JigsawPlanner(
             val high = minOf(centerY + d + 1, height.maxBuildHeight - padding.top())
             val bounds = AABB((x - d).toDouble(), low.toDouble(), (z - d).toDouble(),
                 (x + d + 1).toDouble(), high.toDouble(), (z + d + 1).toDouble())
-            val space = Shapes.join(Shapes.create(bounds), Shapes.create(AABB.of(root.boundingBox)), BooleanOp.ONLY_FIRST)
-            JigsawExpansion(input, aliases, settings, job).run(root, space).forEach(builder::addPiece)
+            JigsawExpansion(input, aliases, settings, job).run(root, bounds).forEach(builder::addPiece)
         })
     }
 }

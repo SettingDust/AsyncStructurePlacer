@@ -2,6 +2,8 @@ package settingdust.async_structure_placer
 
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap
+import net.minecraft.core.SectionPos
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Holder
 import net.minecraft.core.registries.Registries
@@ -18,9 +20,6 @@ import net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool.
 import net.minecraft.world.level.levelgen.structure.pools.alias.PoolAliasLookup
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate.StructureBlockInfo
 import net.minecraft.world.phys.AABB
-import net.minecraft.world.phys.shapes.BooleanOp
-import net.minecraft.world.phys.shapes.Shapes
-import net.minecraft.world.phys.shapes.VoxelShape
 
 internal class JigsawExpansion(
     private val input: GenerationContext,
@@ -28,7 +27,42 @@ internal class JigsawExpansion(
     private val settings: JigsawStructureAccess,
     private val job: Job
 ) {
-    private class Space(var free: VoxelShape)
+    /** One sparse 16³ grid per collision domain. Only accepted boxes are indexed. */
+    private class Space(val bounds: AABB) {
+        private val cells = Long2ObjectOpenHashMap<ArrayList<AABB>>()
+
+        private inline fun forEachCell(box: BoundingBox, visit: (Long) -> Unit) {
+            // BoundingBox maxima are inclusive. Arithmetic shifts floor negative coordinates.
+            for (x in (box.minX() shr 4)..(box.maxX() shr 4)) {
+                for (y in (box.minY() shr 4)..(box.maxY() shr 4)) {
+                    for (z in (box.minZ() shr 4)..(box.maxZ() shr 4)) {
+                        visit(SectionPos.asLong(x, y, z))
+                    }
+                }
+            }
+        }
+
+        fun fits(box: BoundingBox): Boolean {
+            val test = AABB.of(box).deflate(0.25)
+            if (test.minX < bounds.minX || test.maxX > bounds.maxX ||
+                test.minY < bounds.minY || test.maxY > bounds.maxY ||
+                test.minZ < bounds.minZ || test.maxZ > bounds.maxZ) return false
+            forEachCell(box) { key ->
+                val occupied = cells.get(key) ?: return@forEachCell
+                for (index in occupied.indices) if (occupied[index].intersects(test)) return false
+            }
+            return true
+        }
+
+        fun occupy(box: BoundingBox) {
+            val full = AABB.of(box)
+            forEachCell(box) { key ->
+                val occupied = cells.get(key) ?: ArrayList<AABB>().also { cells.put(key, it) }
+                occupied.add(full)
+            }
+        }
+    }
+
     private class Pending(val piece: PoolElementStructurePiece, val space: Space, val depth: Int)
 
     private val pools = input.registryAccess().registryOrThrow(Registries.TEMPLATE_POOL)
@@ -37,9 +71,11 @@ internal class JigsawExpansion(
     private val queue = SequencedPriorityIterator<Pending>()
     private val pieces = ArrayList<PoolElementStructurePiece>()
 
-    fun run(root: PoolElementStructurePiece, space: VoxelShape): List<PoolElementStructurePiece> {
+    fun run(root: PoolElementStructurePiece, bounds: AABB): List<PoolElementStructurePiece> {
         pieces.add(root)
-        expand(Pending(root, Space(space), 0))
+        val outside = Space(bounds)
+        outside.occupy(root.boundingBox)
+        expand(Pending(root, outside, 0))
         while (queue.hasNext()) expand(queue.next())
         return pieces
     }
@@ -73,7 +109,7 @@ internal class JigsawExpansion(
             if (!main.usable() || !main.value().fallback.usable()) continue
             val next = from.pos().relative(JigsawBlock.getFrontFacing(from.state()))
             val space = if (box.isInside(next)) {
-                inside ?: Space(Shapes.create(AABB.of(box))).also { inside = it }
+                inside ?: Space(AABB.of(box)).also { inside = it }
             } else pending.space
             // Both shuffles consume random draws before the first attempt.
             val candidates = ArrayList<StructurePoolElement>()
@@ -113,9 +149,8 @@ internal class JigsawExpansion(
                     val shift = y - initial.minY()
                     val box = initial.moved(0, shift, 0)
                     if (extra > 0) box.encapsulate(BlockPos(box.minX(), y + extra + 1, box.minZ()))
-                    val bounds = AABB.of(box)
-                    if (Shapes.joinIsNotEmpty(space.free, Shapes.create(bounds.deflate(0.25)), BooleanOp.ONLY_SECOND)) continue
-                    space.free = Shapes.joinUnoptimized(space.free, Shapes.create(bounds), BooleanOp.ONLY_FIRST)
+                    if (!space.fits(box)) continue
+                    space.occupy(box)
 
                     val ground = parent.groundLevelDelta
                     val childGround = if (projection == RIGID) ground - delta else element.groundLevelDelta
