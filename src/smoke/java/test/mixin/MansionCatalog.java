@@ -3,7 +3,8 @@ package test.mixin;
 import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import java.util.List;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.injection.ModifyArg;
+import org.spongepowered.asm.mixin.injection.ModifyArgs;
+import org.spongepowered.asm.mixin.injection.invoke.arg.Args;
 import org.spongepowered.asm.mixin.injection.At;
 import settingdust.async_structure_placer.*;
 import test.MansionTrial;
@@ -19,17 +20,20 @@ abstract class MansionCatalog {
         return test.DemandTrial.observeStarts(chunk, future);
     }
 
-    // Only the vanilla control world opts out. All other worlds use the production catalog.
     @ModifyReturnValue(method = "analyzeGroups", at = @At("RETURN"), require = 1)
     private List<?> control(List<?> groups) {
         return MansionTrial.planning() ? groups : List.of();
     }
 
-    // Force storage only in the separate extended fixture. Leave local eligibility and radius intact.
-    @ModifyArg(method = "analyzeGroups", index = 3, require = 1, at = @At(value = "INVOKE",
+    // Only these smoke worlds opt mansions into planning. The control uses vanilla.
+    @ModifyArgs(method = "analyzeGroups", require = 1, at = @At(value = "INVOKE",
             target = "Lsettingdust/async_structure_placer/WorldPlans$Group;<init>(Lnet/minecraft/resources/ResourceLocation;Lnet/minecraft/world/level/levelgen/structure/StructureSet;Lnet/minecraft/world/level/levelgen/structure/placement/RandomSpreadStructurePlacement;Ljava/util/List;Z)V"))
-    private List<StructureProfile> extendedFixture(List<StructureProfile> profiles) {
-        if (test.LocalMansions.ENABLED || test.DemandTrial.ENABLED || !profiles.isEmpty()) return profiles;
-        return List.of(new StructureProfile(0, 144, new RootBounds(0, 0), 0, false));
+    private void mansionFixture(Args args) {
+        if (!MansionTrial.SET.equals(args.get(0))) return;
+        if ((boolean) args.get(4)) throw new AssertionError("production planned mansions");
+        if (!MansionTrial.planning()) return;
+        args.set(4, true);
+        if (!test.LocalMansions.ENABLED && !test.DemandTrial.ENABLED)
+            args.set(3, List.of(new StructureProfile(0, 144, new RootBounds(0, 0), 0, false)));
     }
 }

@@ -1,6 +1,6 @@
 # 结构规划与恢复
 
-- 完整支持的原版 Jigsaw 集合和原版林地府邸集合可提前规划。府邸仅复用本地起点。混合集合可恢复已有布局，新生成沿用原版。
+- 只有成员全部为原版 `JigsawStructure` 且范围分析成功的随机分布集合可参与新规划。林地府邸、混合集合和其他非 Jigsaw 结构沿用原版生成，已有布局仍可恢复。
 - 旧布局按集合 ID 和起点恢复。只要集合仍注册且布局可读取，即使分布规则改变、旧起点不再符合新规则，起点和远端仍共享原布局。恢复不会让该集合获得新布局预测资格。
 - 若某个成员的范围分析抛出异常，ASP 仍恢复该集合的已存布局，新起点交回原版。该集合在目录重建前暂停预测和扩展搜索，原版 8 区块以外的新部件可能缺失。
 - 本地 `STRUCTURE_STARTS` 复用就绪或进行中的预测。未命中或预测失败时交回原版，直到生成结束前阻止同键预测。已确认无效的布局只跳过对应集合。
@@ -34,7 +34,7 @@ Fabric 1.21.1 每 20 tick 采集玩家位置。在影响半径之外提前搜索
 
 运行 `./gradlew.bat build :buildSrc:test worldgenSmoke`，随后可串行运行 `./gradlew.bat worldgenSmoke -PtestC2me`。默认回归验证规划共享、取消、布局恢复、查询与放置。
 
-用 `-PsmokeScenario=<名称>` 选择一组独立检查。`candidateSurvey` 对照原版候选，`movement` 验证玩家移动触发预测，`remoteTrial` 关闭预测后验证远端放置，`recoveryTrial` 和 `mixedTrial` 验证存档恢复及集合变化。`mansionTrial`、`localMansions` 和 `demandTrial` 分别验证府邸放置、本地复用和加权回退。
+用 `-PsmokeScenario=<名称>` 选择一组独立检查。`candidateSurvey` 对照原版候选，`movement` 验证玩家移动触发预测，`remoteTrial` 关闭预测后验证远端放置，`recoveryTrial` 和 `mixedTrial` 验证存档恢复及集合变化。`mansionTrial`、`localMansions` 和 `demandTrial` 仅在测试中为府邸开启规划，分别验证放置、本地复用和加权回退。
 成功后清理本次测试世界，失败时保留现场。
 
 ASP 在共享规划中用 `JigsawPlanner` 包装生物群系判定器，标记本次 `Structure.generate` 调用。`JigsawStructure.findGenerationPoint` 只为带标记的上下文切换到独立根生成，原版仍负责生物群系检查和起点组装。`JigsawExpansion` 在每个父部件展开前检查规划协程的取消状态。普通回退和命令沿用原版。仅优化原版 `JigsawPlacement` 的模组不会加速独立展开。

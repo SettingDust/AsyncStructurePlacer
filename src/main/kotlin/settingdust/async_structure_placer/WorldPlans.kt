@@ -19,8 +19,6 @@ import net.minecraft.world.level.levelgen.WorldgenRandom
 import net.minecraft.world.level.levelgen.structure.StructureSet
 import net.minecraft.world.level.levelgen.structure.StructureStart
 import net.minecraft.world.level.levelgen.structure.placement.RandomSpreadStructurePlacement
-import net.minecraft.world.level.levelgen.structure.BuiltinStructureSets
-import net.minecraft.world.level.levelgen.structure.structures.WoodlandMansionStructure
 import org.slf4j.LoggerFactory
 import java.util.concurrent.CompletableFuture
 
@@ -171,7 +169,6 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         val placement: RandomSpreadStructurePlacement?, profiles: List<StructureProfile>,
         val canPredict: Boolean
     ) {
-        // Local-only sets have no Jigsaw profile and use the fixed prediction range.
         val radius = profiles.maxOfOrNull { it.radius } ?: 0
         val requiresExtendedReferences = radius > 8
     }
@@ -183,14 +180,13 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             val placement = set.placement() as? RandomSpreadStructurePlacement ?: return@mapNotNull null
             val members = set.structures()
             if (members.isEmpty()) return@mapNotNull null
-            val mansion = id == BuiltinStructureSets.WOODLAND_MANSIONS.location() &&
-                members.all { it.structure().value().javaClass == WoodlandMansionStructure::class.java }
-            val jigsaw = members.all { it.structure().value().javaClass == JigsawStructure::class.java }
-            // A partial radius would run weighted selection for unsupported members too.
-            // Keep the group for saved layouts, but only search when every member has bounds.
-            val hasBounds = members.all { it.structure().value() is JigsawStructureAccess }
+            // Weighted fallback can select any member. Keep unsupported sets for recovery only.
+            val supported = members.all {
+                val structure = it.structure().value()
+                structure.javaClass == JigsawStructure::class.java && structure is JigsawStructureAccess
+            }
             val profiles = try {
-                if (hasBounds) members.map { it.structure().value().jigsawProfile(level) } else emptyList()
+                if (supported) members.map { it.structure().value().jigsawProfile(level) } else emptyList()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -198,7 +194,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                     id, dimension, error)
                 return@mapNotNull Group(id, set, placement, emptyList(), canPredict = false)
             }
-            Group(id, set, placement, profiles, mansion || (jigsaw && hasBounds))
+            Group(id, set, placement, profiles, canPredict = supported)
         }.also { sets ->
             log.debug("[ASP] planner active dimension={} sets={}", dimension, sets.size)
         }

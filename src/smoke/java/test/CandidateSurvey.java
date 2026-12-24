@@ -77,6 +77,7 @@ final class CandidateSurvey {
     private static void checkIsolation(Object plans) {
         try {
             var groups = (Map<?, ?>) Probe.read(plans, "getPredictedGroups");
+            if (groups.containsKey(MansionTrial.SET)) throw new AssertionError("mansion prediction");
             var healthy = groups.values().iterator().next();
             var constructor = healthy.getClass().getDeclaredConstructors()[0];
             constructor.setAccessible(true);
