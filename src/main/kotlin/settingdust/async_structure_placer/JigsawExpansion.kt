@@ -42,6 +42,11 @@ internal class JigsawExpansion(
             }
         }
 
+        // Block maxima are inclusive, while the integral AABB upper bounds are exclusive.
+        fun containsXZ(box: BoundingBox): Boolean =
+            box.minX() >= bounds.minX && box.maxX() < bounds.maxX &&
+                box.minZ() >= bounds.minZ && box.maxZ() < bounds.maxZ
+
         fun fits(box: BoundingBox): Boolean {
             val test = AABB.of(box).deflate(0.25)
             if (test.minX < bounds.minX || test.maxX > bounds.maxX ||
@@ -142,6 +147,8 @@ internal class JigsawExpansion(
                     val delta = parentY - childY + JigsawBlock.getFrontFacing(from.state()).stepY
                     val rigid = parentProjection == RIGID && projection == RIGID
                     if (!rigid && surface == -1) {
+                        // Terrain projection and the expansion hack change only Y.
+                        if (!space.containsXZ(initial)) continue
                         surface = input.chunkGenerator().getFirstFreeHeight(source.x, source.z,
                             Heightmap.Types.WORLD_SURFACE_WG, input.heightAccessor(), input.randomState())
                     }
