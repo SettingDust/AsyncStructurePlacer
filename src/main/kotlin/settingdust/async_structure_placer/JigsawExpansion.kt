@@ -20,6 +20,7 @@ import net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool.
 import net.minecraft.world.level.levelgen.structure.pools.alias.PoolAliasLookup
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate.StructureBlockInfo
 import net.minecraft.world.phys.AABB
+import java.util.IdentityHashMap
 
 internal class JigsawExpansion(
     private val input: GenerationContext,
@@ -75,6 +76,7 @@ internal class JigsawExpansion(
     private val random = input.random()
     private val queue = SequencedPriorityIterator<Pending>()
     private val pieces = ArrayList<PoolElementStructurePiece>()
+    private val expansionHeights = IdentityHashMap<StructurePoolElement, IntArray>()
 
     fun run(root: PoolElementStructurePiece, bounds: AABB): List<PoolElementStructurePiece> {
         pieces.add(root)
@@ -92,8 +94,21 @@ internal class JigsawExpansion(
 
     private fun Holder<StructureTemplatePool>.usable() = value().size() > 0 || `is`(Pools.EMPTY)
 
+    private fun expansionHeight(element: StructurePoolElement, rotation: Rotation, connectors: List<StructureBlockInfo>): Int {
+        if (!settings.aspExpansionHack()) return 0
+        if (element !is SinglePoolElement && element !is LegacySinglePoolElement) {
+            return expansionHeight(element.getBoundingBox(templates, BlockPos.ZERO, rotation), connectors)
+        }
+        val values = expansionHeights.getOrPut(element) { IntArray(4) { -1 } }
+        val index = rotation.ordinal
+        if (values[index] >= 0) return values[index]
+        val height = expansionHeight(element.getBoundingBox(templates, BlockPos.ZERO, rotation), connectors)
+        values[index] = height
+        return height
+    }
+
     private fun expansionHeight(box: BoundingBox, connectors: List<StructureBlockInfo>): Int {
-        if (!settings.aspExpansionHack() || box.ySpan > 16) return 0
+        if (box.ySpan > 16) return 0
         var height = 0
         for (connector in connectors) {
             if (!box.isInside(connector.pos().relative(JigsawBlock.getFrontFacing(connector.state())))) continue
@@ -137,7 +152,7 @@ internal class JigsawExpansion(
             if (element === EmptyPoolElement.INSTANCE) return
             for (rotation in Rotation.getShuffled(random)) {
                 val connectors = element.getShuffledJigsawBlocks(templates, BlockPos.ZERO, rotation, random)
-                val extra = expansionHeight(element.getBoundingBox(templates, BlockPos.ZERO, rotation), connectors)
+                val extra = expansionHeight(element, rotation, connectors)
                 for (to in connectors) {
                     if (!JigsawBlock.canAttach(from, to)) continue
                     val origin = next.subtract(to.pos())
