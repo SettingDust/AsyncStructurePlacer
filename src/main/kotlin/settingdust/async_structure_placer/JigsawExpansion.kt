@@ -148,6 +148,7 @@ internal class JigsawExpansion(
         val parentProjection = parent.element.projection
         val bottom = parent.boundingBox.minY()
         val parentY = source.y - bottom
+        val expectedFront = JigsawBlock.getFrontFacing(from.state()).opposite
         var surface = -1
         for (element in candidates) {
             if (element === EmptyPoolElement.INSTANCE) return
@@ -155,6 +156,7 @@ internal class JigsawExpansion(
                 val connectors = element.getShuffledJigsawBlocks(templates, BlockPos.ZERO, rotation, random)
                 val extra = expansionHeight(element, rotation, connectors)
                 for (to in connectors) {
+                    if (JigsawBlock.getFrontFacing(to.state()) != expectedFront) continue
                     if (!JigsawBlock.canAttach(from, to)) continue
                     val origin = next.subtract(to.pos())
                     val initial = element.getBoundingBox(templates, origin, rotation)
