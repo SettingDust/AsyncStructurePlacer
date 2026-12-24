@@ -231,12 +231,14 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             var ticket = random.nextInt(entries.sumOf { it.weight() })
             val index = entries.indexOfFirst { ticket -= it.weight(); ticket < 0 }
             val structure = entries.removeAt(index).structure().value()
-            val start = PlanningCancellation.during(currentCoroutineContext().job) {
-                structure.generate(
-                    level.registryAccess(), generator, generator.biomeSource, state.randomState(),
-                    level.structureManager, state.levelSeed, pos, 0, level, structure.biomes()::contains
-                )
-            }
+            val biome = java.util.function.Predicate(structure.biomes()::contains)
+            val predicate = if (structure is JigsawStructureAccess) {
+                JigsawPlanner(structure, currentCoroutineContext().job, biome)
+            } else biome
+            val start = structure.generate(
+                level.registryAccess(), generator, generator.biomeSource, state.randomState(),
+                level.structureManager, state.levelSeed, pos, 0, level, predicate
+            )
             currentCoroutineContext().ensureActive()
             if (start.isValid) {
                 start.boundingBox // populate the lazy bounds before sharing

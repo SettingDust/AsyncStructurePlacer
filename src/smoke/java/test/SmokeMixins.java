@@ -11,6 +11,7 @@ import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 public final class SmokeMixins implements IMixinConfigPlugin {
     @Override public List<String> getMixins() {
         var mixins = new ArrayList<String>();
+        if (Boolean.getBoolean("asp.jigsawBaseline")) mixins.add("VanillaExpansion");
         if (Boolean.getBoolean("asp.remoteTrial")) mixins.add("NoPrediction");
         if (Boolean.getBoolean("asp.recoveryTrial")) mixins.add("FailProfile");
         mixins.addAll(List.of("DelayView", "ObserveLayout", "PauseExpansion"));

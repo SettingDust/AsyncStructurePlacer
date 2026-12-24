@@ -51,7 +51,7 @@ internal data class StructureProfile(
                 if (!vanilla) estimated = true
                 for (rotation in Rotation.values()) {
                     val box = element.getBoundingBox(level.structureManager, BlockPos.ZERO, rotation)
-                    bounds = bounds.union(RootBounds.of(box, range.aspNamedAnchor()))
+                    bounds = bounds.union(RootBounds.of(box, range.aspAnchor().isPresent))
                 }
             }
             // Custom elements may have position-dependent boxes. Keep the old allowance as a floor.

@@ -37,6 +37,14 @@ Fabric 1.21.1 每 20 tick 采集玩家位置。在影响半径之外提前搜索
 用 `-PsmokeScenario=<名称>` 选择一组独立检查。`candidateSurvey` 对照原版候选，`movement` 验证玩家移动触发预测，`remoteTrial` 关闭预测后验证远端放置，`recoveryTrial` 和 `mixedTrial` 验证存档恢复及集合变化。`mansionTrial`、`localMansions` 和 `demandTrial` 分别验证府邸放置、本地复用和加权回退。
 成功后清理本次测试世界，失败时保留现场。
 
+ASP 在共享规划中用 `JigsawPlanner` 包装生物群系判定器，标记本次 `Structure.generate` 调用。`JigsawStructure.findGenerationPoint` 只为带标记的上下文切换到独立根生成，原版仍负责生物群系检查和起点组装。`JigsawExpansion` 在每个父部件展开前检查规划协程的取消状态。普通回退和命令沿用原版。仅优化原版 `JigsawPlacement` 的模组不会加速独立展开。
+
+`-PsmokeScenario=jigsawBaseline` 使用种子 0 和普通地形，排除 Structure Layout Optimizer。测试核对原版和生产展开的执行来源、生成点和随机调用次数，并在后续部件追加连接前比较根和直接子部件的有序 NBT 与累计随机调用次数。
+
+测试逐字段比较完整起点 NBT 和整体包围盒，并校验固定生成点、部件数与按键排序的 SNBT 快照 Murmur3-128 摘要。固定坐标和生物群系判定用于隔离布局，不验证自然选址或方块放置。升级版本时先核查差异，再更新期望值。
+
+定向模板在测试数据包内生成。两组镜像入口交换 `selection_priority`，验证同一父部件内部共享空间且子部件可在自身内部继续嵌套。三条分支按 A、B、C 接受，按 `placement_priority` 让 B 和它新增的高优先级后代先展开，再按入队顺序展开同级的 A、C。测试另行断言模板 ID 序列。
+
 ## 关闭生命周期
 
 `ServerLevel.close()` 开始后，维度禁止首次创建或重新取得规划器。`WorldPlans.close()` 停止接纳新阶段，关闭预测队列，取消尚未晋升的预测。`StageLifecycle` 在已接纳的 STARTS 完成原版回调和所有权清理、REFERENCES 和 LOAD 完成原版处理与视图安装后，才取消共享规划作用域。阶段失败也会释放登记。调用方取消返回的 Future 副本不影响底层阶段。

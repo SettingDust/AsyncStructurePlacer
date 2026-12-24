@@ -308,7 +308,8 @@ public class Probe implements PreLaunchEntrypoint {
                 """);
             if (MansionTrial.ENABLED) MansionTrial.prepare(round, access.getLevelPath(net.minecraft.world.level.storage.LevelResource.ROOT));
             if (DemandTrial.ENABLED) DemandTrial.pack(pack);
-            if (!CandidateSurvey.ENABLED && !MansionTrial.ENABLED) {
+            if (JigsawBaseline.ENABLED) JigsawBaseline.pack(pack);
+            else if (!CandidateSurvey.ENABLED && !MansionTrial.ENABLED) {
                 try (var input = Probe.class.getResourceAsStream("/village.json")) { Files.copy(input, structure); }
                 // The flat preset only includes villages and strongholds. Use the latter as a small Jigsaw set.
                 Files.writeString(structure.resolveSibling("small.json"), Files.readString(structure)
@@ -327,6 +328,10 @@ public class Probe implements PreLaunchEntrypoint {
                     ServerPacksSource.createPackRepository(access), List.of(dummy), new BlockPos(0, 80, 0))) {
                 server.initServer();
                 var level = server.overworld();
+                if (JigsawBaseline.ENABLED) {
+                    JigsawBaseline.run(level);
+                    return;
+                }
                 if (MansionTrial.ENABLED) {
                     MansionTrial.run(level);
                     return;

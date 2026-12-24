@@ -79,7 +79,7 @@ tasks.register<JavaExec>("worldgenSmoke") {
         "Performance scenarios were removed. Use -PsmokeScenario=movement for the functional check."
     }
     val scenarios = setOf("mansionTrial", "localMansions", "demandTrial", "candidateSurvey",
-        "remoteTrial", "mixedTrial", "recoveryTrial", "movement")
+        "remoteTrial", "mixedTrial", "recoveryTrial", "movement", "jigsawBaseline")
     val selected = scenarios.filter { providers.gradleProperty(it).isPresent } +
         listOfNotNull(providers.gradleProperty("smokeScenario").orNull)
     require(selected.size <= 1) { "Select one smoke scenario: $selected" }
@@ -91,7 +91,10 @@ tasks.register<JavaExec>("worldgenSmoke") {
         systemProperty("asp.mansionTrial", true)
         maxHeapSize = "8g"
     }
-    systemProperty("asp.normalTerrain", mansion || scenario == "candidateSurvey")
+    systemProperty("asp.normalTerrain", mansion || scenario == "candidateSurvey" || scenario == "jigsawBaseline")
+    if (scenario == "jigsawBaseline") {
+        classpath = classpath.filter { !it.name.contains("structure-layout-optimizer") }
+    }
 
     doFirst {
         workingDir.mkdirs()
