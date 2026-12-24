@@ -4,12 +4,16 @@ import settingdust.async_structure_placer.*;
 
 /** Observe the actual production cache without adding any admission hooks. */
 final class FallbackOwners {
-    @SuppressWarnings("unchecked")
     static boolean blocks(WorldPlans plans, Object key) {
+        return cache(plans).reserved(key);
+    }
+
+    @SuppressWarnings("unchecked")
+    static PlanCache<Object, ?> cache(WorldPlans plans) {
         try {
             var field = WorldPlans.class.getDeclaredField("cache");
             field.setAccessible(true);
-            return ((PlanCache<Object, ?>)field.get(plans)).reserved(key);
+            return (PlanCache<Object, ?>) field.get(plans);
         } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
     }
 

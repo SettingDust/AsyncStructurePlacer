@@ -13,8 +13,10 @@ import settingdust.async_structure_placer.WorldPlans;
 abstract class LevelPlans implements PlanOwner {
     @Unique private volatile WorldPlans asp$plans;
     @Unique private Object asp$resources;
+    @Unique private boolean asp$closed;
 
     @Override public synchronized WorldPlans aspPlans() {
+        if (asp$closed) throw new IllegalStateException("Level is closing");
         var level = (ServerLevel) (Object) this;
         var resources = level.getServer().getResourceManager();
         if (asp$plans == null) asp$plans = new WorldPlans(level);
@@ -36,6 +38,11 @@ abstract class LevelPlans implements PlanOwner {
 
     @Inject(method = "close", at = @At("HEAD"))
     private void asp$close(CallbackInfo ci) {
-        if (asp$plans != null) asp$plans.close();
+        WorldPlans plans;
+        synchronized (this) {
+            asp$closed = true;
+            plans = asp$plans;
+        }
+        if (plans != null) plans.close();
     }
 }

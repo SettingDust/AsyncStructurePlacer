@@ -12,7 +12,6 @@ import net.minecraft.world.level.chunk.status.ChunkStatusTasks;
 import net.minecraft.world.level.chunk.status.WorldGenContext;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 import settingdust.async_structure_placer.PlanOwner;
-import settingdust.async_structure_placer.LocalView;
 import java.util.concurrent.CompletableFuture;
 
 @Mixin(ChunkStatusTasks.class)
@@ -37,17 +36,14 @@ abstract class WorldgenTasks {
     private static CompletableFuture<ChunkAccess> asp$view(
             WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> cache,
             ChunkAccess chunk, Operation<CompletableFuture<ChunkAccess>> original) {
-        var vanilla = original.call(context, step, cache, chunk);
-        if (!context.level().getServer().getWorldData().worldGenOptions().generateStructures()) return vanilla;
         // Loading skips reference generation for a partially saved protochunk.
-        if (step.targetStatus() == ChunkStatus.STRUCTURE_STARTS &&
-                !chunk.getPersistedStatus().isOrAfter(ChunkStatus.STRUCTURE_REFERENCES)) return vanilla;
-        var planner = ((PlanOwner) context.level()).aspPlans();
-        var plans = chunk.getPersistedStatus().isOrAfter(ChunkStatus.FEATURES)
-                ? planner.restoreView(chunk) : planner.prepareView(chunk);
-        return vanilla.thenCombine(plans, (result, starts) -> {
-            ((LocalView) result).aspSetStarts(starts);
-            return result;
-        });
+        if (!context.level().getServer().getWorldData().worldGenOptions().generateStructures() ||
+                (step.targetStatus() == ChunkStatus.STRUCTURE_STARTS &&
+                        !chunk.getPersistedStatus().isOrAfter(ChunkStatus.STRUCTURE_REFERENCES))) {
+            return original.call(context, step, cache, chunk);
+        }
+        return ((PlanOwner) context.level()).aspPlans().generateView(chunk,
+                chunk.getPersistedStatus().isOrAfter(ChunkStatus.FEATURES),
+                () -> original.call(context, step, cache, chunk));
     }
 }

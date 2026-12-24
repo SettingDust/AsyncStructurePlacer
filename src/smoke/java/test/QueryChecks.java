@@ -21,6 +21,10 @@ import settingdust.async_structure_placer.WorldPlans;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 
 final class QueryChecks {
     static void verify(ServerLevel level, ChunkAccess generated, StructureStart start) {
@@ -47,7 +51,53 @@ final class QueryChecks {
                     .findFirst().orElseThrow();
             checkRegion(level, full, restored);
         }
+        verifyShutdown(level, target, start, true);
+        verifyShutdown(level, target, start, false);
+        System.out.println("ASP_DRAIN_OK " + target);
         System.out.println("ASP_QUERIES_OK " + target);
+    }
+
+    private static void verifyShutdown(ServerLevel level, net.minecraft.world.level.ChunkPos target,
+                                       StructureStart expected, boolean restore) {
+        var chunk = new ProtoChunk(target, UpgradeData.EMPTY, level, level.registryAccess().registryOrThrow(Registries.BIOME), null);
+        var plans = new WorldPlans(level);
+        var job = FallbackOwners.cache(plans).getScope().getCoroutineContext().get(kotlinx.coroutines.Job.Key);
+        var starts = new CompletableFuture<ChunkAccess>();
+        var refs = new CompletableFuture<ChunkAccess>() {
+            CompletionStage<?> layout;
+
+            @Override public <U, V> CompletableFuture<V> thenCombine(
+                    CompletionStage<? extends U> other, BiFunction<? super ChunkAccess, ? super U, ? extends V> publish) {
+                layout = other;
+                return super.thenCombine(other, publish);
+            }
+        };
+        var entered = new CompletableFuture<Void>();
+        var waiter = plans.generateStarts(chunk, ignored -> { entered.complete(null); return starts; });
+        entered.orTimeout(30, TimeUnit.SECONDS).join();
+        var view = plans.generateView(chunk, restore, () -> refs);
+        // Wait for the exact layout consumed by this stage, leaving vanilla pending.
+        refs.layout.toCompletableFuture().copy().orTimeout(30, TimeUnit.SECONDS).join();
+        plans.close();
+        plans.close();
+        if (!waiter.cancel(false)) throw new AssertionError("STARTS waiter already completed");
+        try {
+            plans.generateStarts(chunk, ignored -> { throw new AssertionError("late generation"); });
+            throw new AssertionError("accepted after shutdown");
+        } catch (IllegalStateException expectedRejection) { /* admission closed */ }
+        if (restore) starts.complete(chunk);
+        if (!job.isActive()) throw new AssertionError("planner released before publication");
+        if (view.isDone() || !((LocalView) chunk).aspStarts().isEmpty())
+            throw new AssertionError("view published before vanilla completed");
+        refs.complete(chunk);
+        view.orTimeout(30, TimeUnit.SECONDS).join();
+        if (((LocalView) chunk).aspStarts().stream().noneMatch(s -> s.getChunkPos().equals(expected.getChunkPos())
+                && s.getStructure() == expected.getStructure())) throw new AssertionError("lost view");
+        if (!restore) {
+            if (!job.isActive()) throw new AssertionError("waiter released STARTS");
+            starts.completeExceptionally(new IllegalStateException("injected failure"));
+        }
+        if (!job.isCancelled()) throw new AssertionError("planner still active");
     }
 
     private static void checkRegion(ServerLevel level, ChunkAccess chunk, StructureStart start) {

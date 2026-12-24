@@ -30,3 +30,9 @@ Fabric 1.21.1 每 20 tick 采集玩家位置。在影响半径之外提前搜索
 
 用 `-PsmokeScenario=<名称>` 选择一组独立检查。`candidateSurvey` 对照原版候选，`movement` 验证玩家移动触发预测，`remoteTrial` 关闭预测后验证远端放置，`recoveryTrial` 和 `mixedTrial` 验证存档恢复及集合变化。`mansionTrial`、`localMansions` 和 `demandTrial` 分别验证府邸放置、本地复用和加权回退。
 成功后清理本次测试世界，失败时保留现场。
+
+## 关闭生命周期
+
+`ServerLevel.close()` 开始后，维度禁止首次创建或重新取得规划器。`WorldPlans.close()` 停止接纳新阶段，关闭预测队列，取消尚未晋升的预测。`StageLifecycle` 在已接纳的 STARTS 完成原版回调和所有权清理、REFERENCES 和 LOAD 完成原版处理与视图安装后，才取消共享规划作用域。阶段失败也会释放登记。调用方取消返回的 Future 副本不影响底层阶段。
+
+关闭调用方须在销毁资源前排空世界生成任务。ASP 不在 `ServerLevel.close()` 中阻塞等待，也不会替调用方撤票或推进调度器。作用域收到取消信号后，同步计算仍可能继续到下一个取消检查点。

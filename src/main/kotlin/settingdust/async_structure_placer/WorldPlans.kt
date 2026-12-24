@@ -75,6 +75,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     // Keep chunk orchestration responsive while both layout slots are computing.
     private val queries = Dispatchers.Default.limitedParallelism(2)
     private val storage = PlanStorage(level, cache.scope)
+    private val lifecycle = StageLifecycle { cache.close() }
 
     private val predictions = Predictions<Key>(
         cache,
@@ -121,7 +122,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
 
     @Synchronized
     fun predict(players: Set<ChunkPos>) {
-        if (players == previous) return
+        if (!lifecycle.open || players == previous) return
         val snapshot = players.toSet()
         previous = snapshot
         predictions.update(keep = { key ->
@@ -248,16 +249,16 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     fun generateStarts(
         chunk: ChunkAccess,
         vanilla: java.util.function.Function<List<StructureStart>, CompletableFuture<ChunkAccess>>
-    ): CompletableFuture<ChunkAccess> {
+    ): CompletableFuture<ChunkAccess> = lifecycle.track {
         val (owners, snapshot) = synchronized(cache) { cache.beginStarts() to catalog }
-        val task = try {
-            prepareStarts(chunk, owners, snapshot).thenCompose(vanilla)
+        try {
+            prepareStarts(chunk, owners, snapshot).thenCompose(vanilla).whenComplete { _, error ->
+                owners.finish(error == null)
+            }
         } catch (error: Throwable) {
             owners.finish(false)
             throw error
         }
-        // Cancelling the caller must not release ownership while vanilla is still running.
-        return task.whenComplete { _, error -> owners.finish(error == null) }.copy()
     }
 
     private fun prepareStarts(
@@ -297,10 +298,21 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         }
     }
 
-    fun prepareView(chunk: ChunkAccess) = view(chunk.pos, discover = true)
-    fun restoreView(chunk: ChunkAccess) = view(chunk.pos, discover = false)
+    fun generateView(
+        chunk: ChunkAccess, restore: Boolean, vanilla: java.util.function.Supplier<CompletableFuture<ChunkAccess>>
+    ): CompletableFuture<ChunkAccess> = lifecycle.track {
+        val result = vanilla.get()
+        val plans = if (restore) view(chunk.pos, discover = false) else prepareView(chunk)
+        result.thenCombine(plans) { target, starts ->
+            (target as LocalView).aspSetStarts(starts)
+            target
+        }
+    }
 
-    private fun view(target: ChunkPos, discover: Boolean): CompletableFuture<List<StructureStart>> = cache.scope.future(queries) {
+    private fun prepareView(chunk: ChunkAccess) = view(chunk.pos, discover = true)
+    fun restoreView(chunk: ChunkAccess) = lifecycle.track { view(chunk.pos, discover = false) }
+
+    private fun view(target: ChunkPos, discover: Boolean) = cache.scope.future(queries) {
         val snapshot = catalog
         val candidates = linkedSetOf<Key>()
         for (origin in storage.at(target)) {
@@ -326,8 +338,8 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         }.awaitAll().filterNotNull()
     }
 
-    override fun close() {
-        cache.close()
-        predictions.close()
+    override fun close() = lifecycle.close {
+        synchronized(this) { predictions.close() }
+        cache.cancelPredictionsOutside { false }
     }
 }
