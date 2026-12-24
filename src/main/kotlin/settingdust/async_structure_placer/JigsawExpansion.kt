@@ -96,7 +96,8 @@ internal class JigsawExpansion(
 
     private fun expansionHeight(element: StructurePoolElement, rotation: Rotation, connectors: List<StructureBlockInfo>): Int {
         if (!settings.aspExpansionHack()) return 0
-        if (element !is SinglePoolElement && element !is LegacySinglePoolElement) {
+        if (element.javaClass != SinglePoolElement::class.java &&
+            element.javaClass != LegacySinglePoolElement::class.java) {
             return expansionHeight(element.getBoundingBox(templates, BlockPos.ZERO, rotation), connectors)
         }
         val values = expansionHeights.getOrPut(element) { IntArray(4) { -1 } }
