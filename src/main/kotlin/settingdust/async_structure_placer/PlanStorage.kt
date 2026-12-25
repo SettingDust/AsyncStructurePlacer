@@ -26,6 +26,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
+import java.lang.ref.WeakReference
 
 /** Only layouts consumed by world generation are durable. Predictions and misses are session-local. */
 internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope) {
@@ -40,9 +41,20 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
         val name get() = "${origin.pos.x}.${origin.pos.z}.$x0.$z0.$x1.$z1.nbt"
         fun covers(p: ChunkPos) = p.x in x0..x1 && p.z in z0..z1
     }
+
+    // Keep the same start while any chunk or plan still holds it, without retaining every layout.
+    private class Saved(val path: Path, start: StructureStart?) {
+        @Volatile var live = start?.let { WeakReference(it) }
+            private set
+
+        @Synchronized
+        fun adopt(decoded: StructureStart): StructureStart =
+            live?.get() ?: decoded.also { live = WeakReference(it) }
+    }
+
     // Well-formed filenames keep the ordinary startup path free of layout deserialization.
     private class Index {
-        val paths = ConcurrentHashMap<Origin, Path>()
+        val saved = ConcurrentHashMap<Origin, Saved>()
         val blocked = mutableSetOf<Origin>()
         val unidentified = mutableSetOf<ResourceLocation>()
         val savedSets = ConcurrentHashMap<ChunkPos, List<ResourceLocation>>()
@@ -58,11 +70,11 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
         }
         private val regions = ConcurrentHashMap<Long, MutableSet<Entry>>()
 
-        fun add(entry: Entry, path: Path) {
+        fun add(entry: Entry, path: Path, start: StructureStart? = null) {
             for (x in (entry.x0 shr 5)..(entry.x1 shr 5)) for (z in (entry.z0 shr 5)..(entry.z1 shr 5)) {
                 regions.computeIfAbsent(ChunkPos.asLong(x, z)) { ConcurrentHashMap.newKeySet() }.add(entry)
             }
-            paths[entry.origin] = path
+            saved[entry.origin] = Saved(path, start)
             record(entry.origin)
         }
 
@@ -133,7 +145,7 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
                 if (declared != id.toString()) log.warn("[ASP] Invalid or missing {}. Using directory identity {}", manifest, id)
                 for (file in files) {
                     val entry = parseEntry(id, file) ?: recoverEntry(id, file, result) ?: continue
-                    if (result.paths.containsKey(entry.origin)) {
+                    if (result.saved.containsKey(entry.origin)) {
                         result.blocked.add(entry.origin)
                         log.warn("[ASP] Duplicate layouts for {}. Skipping both files", entry.origin)
                     } else result.add(entry, file)
@@ -151,7 +163,7 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
     suspend fun exists(id: ResourceLocation, pos: ChunkPos): Boolean {
         val entries = index.await()
         val origin = Origin(id, pos)
-        return entries.paths.containsKey(origin) || origin in entries.blocked
+        return entries.saved.containsKey(origin) || origin in entries.blocked
     }
 
     private fun decode(tag: net.minecraft.nbt.CompoundTag, pos: ChunkPos): StructureStart {
@@ -176,11 +188,13 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
         val entries = index.await()
         val origin = Origin(id, pos)
         if (origin in entries.blocked) return PlanResult(StructureStart.INVALID_START, id)
-        val path = entries.paths[origin] ?: return if (id in entries.unidentified)
+        val saved = entries.saved[origin] ?: return if (id in entries.unidentified)
             PlanResult(StructureStart.INVALID_START, id) else null
+        saved.live?.get()?.let { return PlanResult(it, blockedSet = id) }
+        val path = saved.path
         return try {
             val tag = withContext(Dispatchers.IO) { NbtIo.readCompressed(path, NbtAccounter.unlimitedHeap()) }
-            val start = decode(tag, pos)
+            val start = saved.adopt(decode(tag, pos).indexed())
             // Vanilla cannot recognize an old start once it leaves the current set.
             PlanResult(start, blockedSet = id)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -194,24 +208,26 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
 
     private val locks = Array(32) { Mutex() }
 
-    suspend fun pin(id: ResourceLocation, start: StructureStart) {
-        if (!start.isValid) return
-        val origin = Origin(id, start.chunkPos)
+    // A different catalog can win between computation and publication, even for a cached miss.
+    suspend fun resolve(id: ResourceLocation, pos: ChunkPos, plan: PlanResult, consume: Boolean): PlanResult {
+        val start = plan.start
+        val origin = Origin(id, pos)
         val entries = index.await()
-        if (entries.paths.containsKey(origin)) return
-        locks[id.hashCode() and 31].withLock {
-            if (entries.paths.containsKey(origin)) return
+        if (!consume || !start.isValid || entries.saved.containsKey(origin)) return load(id, pos) ?: plan
+        return locks[id.hashCode() and 31].withLock {
+            load(id, pos)?.let { return@withLock it }
             val box = start.boundingBox
             val entry = Entry(origin, box.minX() shr 4, box.minZ() shr 4, box.maxX() shr 4, box.maxZ() shr 4)
             withContext(Dispatchers.IO) {
-            val dir = directory(id)
+                val dir = directory(id)
                 Files.createDirectories(dir)
                 val manifest = dir.resolve("set.txt")
                 if (!Files.exists(manifest)) publish(manifest) { Files.writeString(it, id.toString()) }
                 val path = dir.resolve(entry.name)
                 publish(path) { NbtIo.writeCompressed(start.createTag(context, start.chunkPos), it) }
-                entries.add(entry, path)
+                entries.add(entry, path, start)
             }
+            plan
         }
     }
 

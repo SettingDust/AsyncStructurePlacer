@@ -40,6 +40,11 @@ interface OriginFilter {
 // Any indexed save or completed rejection owns the set. A failed prediction leaves it to vanilla.
 internal data class PlanResult(val start: StructureStart, val blockedSet: ResourceLocation? = null)
 
+@Suppress("CAST_NEVER_SUCCEEDS") // IndexedStart is added by Mixin.
+internal fun StructureStart.indexed() = apply {
+    PieceIndex.build(pieces)?.let { (this as IndexedStart).aspSetPieceIndex(it) }
+}
+
 class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     companion object {
         private const val PLANNING_RADIUS = 64
@@ -201,15 +206,10 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
 
     private fun request(group: Group, pos: ChunkPos, demand: Boolean = true) = cache.request(Key(group, pos), demand) {
         try {
-            val saved = storage.load(group.id, pos)
-            val fromDisk = saved != null
-            val start = saved?.start ?: generate(group, pos)
-            if ((fromDisk || group.requiresExtendedReferences) && start.isValid) {
-                // StructureStart is final until the runtime mixin adds IndexedStart.
-                @Suppress("CAST_NEVER_SUCCEEDS")
-                PieceIndex.build(start.pieces)?.let { (start as IndexedStart).aspSetPieceIndex(it) }
-            }
-            saved ?: PlanResult(start, blockedSet = if (start.isValid) null else group.id)
+            storage.load(group.id, pos)?.let { return@request it }
+            val start = generate(group, pos)
+            if (group.requiresExtendedReferences && start.isValid) start.indexed()
+            PlanResult(start, blockedSet = if (start.isValid) null else group.id)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -271,7 +271,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                 // Saved layouts still own their origins after a datapack shrinks the set.
                 if (extended || storage.exists(group.id, pos)) {
                     async {
-                        request(group, pos).await().also { if (extended) storage.pin(group.id, it.start) }
+                        storage.resolve(group.id, pos, request(group, pos).await(), consume = extended)
                     }
                 } else {
                     // A miss or failed local prediction leaves the normal vanilla attempt intact.
@@ -326,15 +326,17 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         }
         candidates.map { key ->
             async {
-                val start = request(key.group, key.pos).await().start
-                if (!start.isValid || !start.boundingBox.intersects(
-                        target.minBlockX, target.minBlockZ, target.maxBlockX, target.maxBlockZ
-                    )) return@async null
-                if (discover) storage.pin(key.id, start)
-                start
+                val plan = request(key.group, key.pos).await()
+                val consume = discover && plan.start.covers(target)
+                val resolved = storage.resolve(key.id, key.pos, plan, consume)
+                resolved.start.takeIf { it.covers(target) }
             }
         }.awaitAll().filterNotNull()
     }
+
+    private fun StructureStart.covers(target: ChunkPos) = isValid && boundingBox.intersects(
+        target.minBlockX, target.minBlockZ, target.maxBlockX, target.maxBlockZ
+    )
 
     override fun close() = lifecycle.close {
         synchronized(this) { predictions.close() }

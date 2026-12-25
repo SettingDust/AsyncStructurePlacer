@@ -2,17 +2,23 @@ package test;
 
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtAccounter;
+import net.minecraft.nbt.NbtIo;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.structure.Structure;
+import net.minecraft.world.level.levelgen.structure.StructureStart;
 import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext;
 import net.minecraft.world.level.storage.LevelResource;
 import settingdust.async_structure_placer.*;
@@ -50,6 +56,10 @@ public final class RemoteTrial {
         if (loaded(level) || plans.isReady(SET, ORIGIN) || level.getSeed() != 0) throw new AssertionError("warm origin");
         generated.set(0);
         village = level.registryAccess().registryOrThrow(Registries.STRUCTURE).get(ResourceLocation.withDefaultNamespace("village_plains"));
+        if (round > 4) {
+            race(level, root, round == 6);
+            return;
+        }
         var early = first ? level.getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.STRUCTURE_STARTS).getStartForStructure(village) : null;
         if (first && (early == null || !early.isValid() || generated.get() != 1)) throw new AssertionError("origin first");
         var edge = level.getChunk(target.x, target.z, ChunkStatus.STRUCTURE_REFERENCES);
@@ -89,5 +99,89 @@ public final class RemoteTrial {
         for (var state : blocks) hash.putInt(net.minecraft.world.level.block.Block.getId(state));
         System.out.printf("ASP_REMOTE_OK target=%s originFirst=%s pieces=%d calls=%d speculative=%d loadedAfterFeatures=%s query=%d blocks=%d markers=%d digest=%s%n",
                 target, first, remote.getPieces().size(), generated.get(), speculative.get(), afterFeatures, query.size(), blocks.size(), markers, hash.hash());
+    }
+
+    private static volatile Gate gate;
+
+    private static final class Gate {
+        final CompletableFuture<StructureStart> layout = new CompletableFuture<>();
+        final CompletableFuture<Void> release = new CompletableFuture<>();
+    }
+
+    public static void generated(StructureStart start) {
+        var current = gate;
+        if (current != null && start.isValid() && start.getStructure() == village && ORIGIN.equals(start.getChunkPos())) {
+            if (!current.layout.complete(start)) throw new AssertionError("duplicate village layout");
+            current.release.orTimeout(90, TimeUnit.SECONDS).join();
+        }
+    }
+
+    private static CompletableFuture<ChunkAccess> request(ServerLevel level, ChunkPos pos, ChunkStatus status) {
+        return CompletableFuture.supplyAsync(() -> level.getChunkSource().getChunkFuture(pos.x, pos.z, status, true))
+                .thenCompose(f -> f).thenApply(result -> result.orElseThrow(() -> new AssertionError("unloaded " + pos)));
+    }
+
+    private static <T> T await(ServerLevel level, CompletableFuture<T> future) {
+        future.orTimeout(30, TimeUnit.SECONDS);
+        level.getServer().managedBlock(() -> {
+            level.getChunkSource().pollTask();
+            return future.isDone();
+        });
+        return future.join();
+    }
+
+    private static void reload(ServerLevel level, CompoundTag layout) throws Exception {
+        var server = level.getServer();
+        var key = ResourceLocation.parse(layout.getList("Children", 10).getCompound(0)
+                .getCompound("pool_element").getString("location"));
+        var template = level.getStructureManager().get(key).orElseThrow().save(new CompoundTag());
+        for (var block : template.getList("blocks", 10)) {
+            var nbt = ((CompoundTag) block).getCompound("nbt");
+            if (nbt.contains("pool")) nbt.putString("pool", "minecraft:empty");
+        }
+        var file = server.getWorldPath(LevelResource.DATAPACK_DIR).resolve("extended/data/minecraft/structure")
+                .resolve(key.getPath() + ".nbt");
+        Files.createDirectories(file.getParent());
+        NbtIo.writeCompressed(template, file);
+        server.reloadResources(server.getPackRepository().getSelectedIds()).join();
+    }
+
+    private static void race(ServerLevel level, Path root, boolean oldFirst) throws Exception {
+        var old = new Gate();
+        var fresh = new Gate();
+        var context = StructurePieceSerializationContext.fromLevel(level);
+        gate = old;
+        try {
+            var edge = request(level, new ChunkPos(356, 5), ChunkStatus.STRUCTURE_REFERENCES);
+            var large = await(level, old.layout);
+            if (large.getPieces().size() != 1696 || edge.isDone()) throw new AssertionError("old layout");
+            reload(level, large.createTag(context, ORIGIN));
+            gate = fresh;
+            var center = request(level, ORIGIN, ChunkStatus.STRUCTURE_STARTS);
+            var small = await(level, fresh.layout);
+            if (small.getPieces().size() != 1 || center.isDone()) throw new AssertionError("reloaded layout");
+
+            (oldFirst ? old : fresh).release.complete(null);
+            await(level, oldFirst ? edge : center);
+            (oldFirst ? fresh : old).release.complete(null);
+            var local = await(level, center).getStartForStructure(village);
+            var remote = ((LocalView) await(level, edge)).aspStarts().stream()
+                    .filter(s -> s.getStructure() == village && ORIGIN.equals(s.getChunkPos())).toList();
+            if (local != (oldFirst ? large : small) || generated.get() != 2
+                    || (oldFirst ? remote.size() != 1 || remote.getFirst() != local : !remote.isEmpty()))
+                throw new AssertionError("reload winner oldFirst=" + oldFirst + " remote=" + remote.size() + " calls=" + generated);
+            try (var files = Files.walk(root)) {
+                var saved = files.filter(p -> p.getFileName().toString().startsWith("346.5.") && p.toString().endsWith(".nbt")).toList();
+                if (saved.size() != 1 || !Files.readString(saved.getFirst().resolveSibling("set.txt")).equals(SET.toString())
+                        || !local.createTag(context, ORIGIN).equals(NbtIo.readCompressed(saved.getFirst(), NbtAccounter.unlimitedHeap())))
+                    throw new AssertionError("reload disk layout " + saved);
+            }
+            System.out.printf("ASP_REMOTE_RELOAD_OK oldFirst=%s pieces=%d remote=%d%n",
+                    oldFirst, local.getPieces().size(), remote.size());
+        } finally {
+            gate = null;
+            old.release.complete(null);
+            fresh.release.complete(null);
+        }
     }
 }

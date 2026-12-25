@@ -276,7 +276,7 @@ public class Probe implements PreLaunchEntrypoint {
         try {
             var suite = Files.createTempDirectory(Path.of("."), "test-");
             System.out.println("ASP_SMOKE_DIR " + suite.toAbsolutePath());
-            int worlds = DemandTrial.ENABLED || RemoteTrial.ENABLED ? 4
+            int worlds = RemoteTrial.ENABLED ? 6 : DemandTrial.ENABLED ? 4
                     : LocalMansions.ENABLED ? LocalMansions.Mode.values().length
                     : MansionTrial.ENABLED ? 3 : RecoveryTrial.ENABLED ? RecoveryTrial.modes().length : 1;
             for (int round = 1; round <= worlds; round++) runWorld(round, suite.resolve("round-" + round));

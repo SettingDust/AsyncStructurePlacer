@@ -29,7 +29,9 @@ abstract class ObserveLayout {
                 net.minecraft.world.level.levelgen.structure.structures.WoodlandMansionStructure)
             return test.MansionTrial.generate(pos, () -> original.call(
                     registry, generator, biomes, state, templates, seed, pos, references, level, valid));
-        return CancellationChecks.observe(pos, () -> original.call(
+        var start = CancellationChecks.observe(pos, () -> original.call(
                 registry, generator, biomes, state, templates, seed, pos, references, level, valid));
+        if (test.RemoteTrial.ENABLED) test.RemoteTrial.generated(start);
+        return start;
     }
 }
