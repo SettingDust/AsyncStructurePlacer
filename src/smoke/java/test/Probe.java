@@ -280,6 +280,10 @@ public class Probe implements PreLaunchEntrypoint {
                     : LocalMansions.ENABLED ? LocalMansions.Mode.values().length
                     : MansionTrial.ENABLED ? 3 : RecoveryTrial.ENABLED ? RecoveryTrial.modes().length : 1;
             for (int round = 1; round <= worlds; round++) runWorld(round, suite.resolve("round-" + round));
+            if (RemoteTrial.ENABLED) {
+                var history = suite.resolve("history");
+                for (int round = 7; round <= 9; round++) runWorld(round, history);
+            }
             // Recovery and mansion fixtures copy layouts from earlier rounds.
             try (var paths = Files.walk(suite)) {
                 for (var path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) Files.delete(path);
@@ -310,10 +314,14 @@ public class Probe implements PreLaunchEntrypoint {
             if (DemandTrial.ENABLED) DemandTrial.pack(pack);
             if (JigsawBaseline.ENABLED) JigsawBaseline.pack(pack);
             else if (!CandidateSurvey.ENABLED && !MansionTrial.ENABLED) {
-                try (var input = Probe.class.getResourceAsStream("/village.json")) { Files.copy(input, structure); }
+                try (var input = Probe.class.getResourceAsStream("/village.json")) {
+                    Files.copy(input, structure, StandardCopyOption.REPLACE_EXISTING);
+                }
                 // The flat preset only includes villages and strongholds. Use the latter as a small Jigsaw set.
                 Files.writeString(structure.resolveSibling("small.json"), Files.readString(structure)
                         .replace("256", "48").replace("24", "2"));
+                if (RemoteTrial.ENABLED && round == 7)
+                    Files.copy(structure.resolveSibling("small.json"), structure, StandardCopyOption.REPLACE_EXISTING);
                 var smallSet = structure.getParent().resolveSibling("structure_set").resolve("strongholds.json");
                 Files.createDirectories(smallSet.getParent());
                 Files.writeString(smallSet, """

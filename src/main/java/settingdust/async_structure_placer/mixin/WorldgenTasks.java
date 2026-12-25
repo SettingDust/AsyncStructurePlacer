@@ -48,7 +48,7 @@ abstract class WorldgenTasks {
             return original.call(context, step, cache, chunk);
         }
         return ((PlanOwner) context.level()).aspPlans().generateView(chunk,
-                chunk.getPersistedStatus().isOrAfter(ChunkStatus.FEATURES),
+                step.targetStatus() == ChunkStatus.STRUCTURE_STARTS,
                 () -> original.call(context, step, cache, chunk));
     }
 }

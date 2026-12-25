@@ -5,6 +5,8 @@
 - 若某个成员的范围分析抛出异常，ASP 仍恢复该集合的已存布局，新起点交回原版。该集合在目录重建前暂停预测和扩展搜索，原版 8 区块以外的新部件可能缺失。
 - 本地 `STRUCTURE_STARTS` 复用就绪或进行中的预测。未命中或预测失败时交回原版，直到生成结束前阻止同键预测。已确认无效的布局只跳过对应集合。
 - 影响半径超过 8 个区块时，远端 `STRUCTURE_REFERENCES` 按需取得候选布局，再检查真实包围盒。关闭预测也能在起点区块未加载时完成远端放置。
+- 目标区块在生成引用时确定远端起点。非空列表写入区块 NBT 的 `async_structure_placer:references`，每项只含集合 ID `set` 和起点坐标 `pos`。原版引用不变。
+- 已到达 `STRUCTURE_REFERENCES` 的区块只按记录的键读取已保存布局，不重新扫描空间索引。缺少字段视为空，不迁移旧引用。旧版已放置的方块保留，但原有远端结构可能不再能被查询。
 - 候选枚举对原版 `RandomSpreadStructurePlacement` 使用网格加速，其他实现按棋盘距离由近到远调用 `isStructureChunk`。通用扫描在预测时每个玩家位置、每个集合最多检查 4,096 个坐标，远端引用则查完整范围。新布局接管资格仍限于原有随机分布集合。
 - 预测枚举失败时，仅丢弃该玩家位置下该集合本轮的候选。协程取消继续传播，真实生成请求仍会报告枚举失败。
 - 每维度的 `async_structure_placer/v2` 只保存已消费的有效扩展布局。已有存档占用原集合和起点，已索引的布局无法读取时保留原文件并跳过该集合，避免重掷影响已生成区域。
@@ -35,7 +37,7 @@ Fabric 1.21.1 每 20 tick 采集玩家位置。在影响半径之外提前搜索
 
 运行 `./gradlew.bat build :buildSrc:test worldgenSmoke`，随后可串行运行 `./gradlew.bat worldgenSmoke -PtestC2me`。默认回归验证规划共享、取消、布局恢复、查询与放置。
 
-用 `-PsmokeScenario=<名称>` 选择一组独立检查。`candidateSurvey` 对照原版候选，`movement` 验证玩家移动触发预测，`remoteTrial` 关闭预测后验证远端放置，`recoveryTrial` 和 `mixedTrial` 验证存档恢复及集合变化。`mansionTrial`、`localMansions` 和 `demandTrial` 仅在测试中为府邸开启规划，分别验证放置、本地复用和加权回退。
+用 `-PsmokeScenario=<名称>` 选择一组独立检查。`candidateSurvey` 对照原版候选，`movement` 验证玩家移动触发预测，`remoteTrial` 关闭预测后验证远端放置及新旧区块跨开服的引用历史，`recoveryTrial` 和 `mixedTrial` 验证存档恢复及集合变化。`mansionTrial`、`localMansions` 和 `demandTrial` 仅在测试中为府邸开启规划，分别验证放置、本地复用和加权回退。
 成功后清理本次测试世界，失败时保留现场。
 
 ASP 在共享规划中用 `JigsawPlanner` 包装生物群系判定器，标记本次 `Structure.generate` 调用。`JigsawStructure.findGenerationPoint` 只为带标记的上下文切换到独立根生成，原版仍负责生物群系检查和起点组装。`JigsawExpansion` 在每个父部件展开前检查规划协程的取消状态。普通回退和命令沿用原版。仅优化原版 `JigsawPlacement` 的模组不会加速独立展开。

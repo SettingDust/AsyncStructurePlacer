@@ -24,7 +24,7 @@ import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSeriali
 import net.minecraft.world.level.storage.LevelResource;
 import settingdust.async_structure_placer.*;
 
-/** No saved fixtures, no player prediction. Compare independent fresh-world request orders. */
+/** Compare fresh-world request orders, then reopen one world across a village configuration change. */
 public final class RemoteTrial {
     public static final boolean ENABLED = Boolean.getBoolean("asp.remoteTrial");
     private static final ChunkPos ORIGIN = new ChunkPos(346, 5);
@@ -47,6 +47,11 @@ public final class RemoteTrial {
     }
 
     static void run(ServerLevel level, int round) throws Exception {
+        village = level.registryAccess().registryOrThrow(Registries.STRUCTURE).get(ResourceLocation.withDefaultNamespace("village_plains"));
+        if (round >= 7) {
+            history(level, round);
+            return;
+        }
         boolean first = round % 2 == 0, far = round > 2;
         var target = far ? new ChunkPos(345, 20) : new ChunkPos(356, 5);
         var plans = ((PlanOwner)level).aspPlans();
@@ -56,7 +61,6 @@ public final class RemoteTrial {
         }
         if (loaded(level) || plans.isReady(SET, ORIGIN) || level.getSeed() != 0) throw new AssertionError("warm origin");
         generated.set(0);
-        village = level.registryAccess().registryOrThrow(Registries.STRUCTURE).get(ResourceLocation.withDefaultNamespace("village_plains"));
         if (round > 4) {
             race(level, root, round == 6);
             return;
@@ -100,6 +104,32 @@ public final class RemoteTrial {
         for (var state : blocks) hash.putInt(net.minecraft.world.level.block.Block.getId(state));
         System.out.printf("ASP_REMOTE_OK target=%s originFirst=%s pieces=%d calls=%d speculative=%d loadedAfterFeatures=%s query=%d blocks=%d markers=%d digest=%s%n",
                 target, first, remote.getPieces().size(), generated.get(), speculative.get(), afterFeatures, query.size(), blocks.size(), markers, hash.hash());
+    }
+
+    private static void history(ServerLevel level, int round) {
+        var old = level.getChunk(345, 20, ChunkStatus.FEATURES);
+        checkHistory(level, old, false, round == 7);
+        if (round >= 8) {
+            var fresh = level.getChunk(356, 5, ChunkStatus.FEATURES);
+            checkHistory(level, fresh, true, round == 8);
+            checkHistory(level, old, false, false);
+        }
+        if (round < 9) level.getChunkSource().save(true);
+        System.out.println("ASP_REMOTE_HISTORY_OK round=" + round);
+    }
+
+    private static void checkHistory(ServerLevel level, ChunkAccess chunk, boolean expected, boolean mark) {
+        var target = chunk.getPos();
+        var marker = target.getMiddleBlockPosition(80);
+        if (mark) chunk.setBlockState(marker, Blocks.EMERALD_BLOCK.defaultBlockState(), false);
+        if (!chunk.getBlockState(marker).is(Blocks.EMERALD_BLOCK)) throw new AssertionError("lost marker " + target);
+        var local = ((LocalView) chunk).aspStarts().stream()
+                .filter(s -> s.getStructure() == village && ORIGIN.equals(s.getChunkPos())).toList();
+        var query = level.structureManager().startsForStructure(target, s -> s == village).stream()
+                .filter(s -> ORIGIN.equals(s.getChunkPos())).toList();
+        if (local.size() != (expected ? 1 : 0) || !query.equals(local)
+                || chunk.getReferencesForStructure(village).contains(ORIGIN.toLong()))
+            throw new AssertionError("history " + target + " local=" + local.size() + " query=" + query.size());
     }
 
     private static volatile Gate gate;

@@ -29,8 +29,18 @@ interface PlanOwner {
     fun aspPlans(): WorldPlans
 }
 
+class RemoteView(origins: List<Origin>, starts: List<StructureStart>) {
+    val origins = java.util.List.copyOf(origins)
+    val starts = java.util.List.copyOf(starts)
+
+    companion object {
+        @JvmField val EMPTY = RemoteView(emptyList(), emptyList())
+    }
+}
+
 interface LocalView {
-    fun aspSetStarts(starts: List<StructureStart>)
+    fun aspSetView(view: RemoteView)
+    fun aspView(): RemoteView
     fun aspStarts(): List<StructureStart>
 }
 
@@ -317,17 +327,30 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         chunk: ChunkAccess, restore: Boolean, vanilla: java.util.function.Supplier<CompletableFuture<ChunkAccess>>
     ): CompletableFuture<ChunkAccess> = lifecycle.track {
         val result = vanilla.get()
-        val plans = if (restore) view(chunk.pos, discover = false) else prepareView(chunk)
-        result.thenCombine(plans) { target, starts ->
-            (target as LocalView).aspSetStarts(starts)
+        val plans = if (restore) savedView(chunk) else prepareView(chunk)
+        result.thenCombine(plans) { target, view ->
+            (target as LocalView).aspSetView(view)
             target
         }
     }
 
-    private fun prepareView(chunk: ChunkAccess) = view(chunk.pos, discover = true)
-    fun restoreView(chunk: ChunkAccess) = lifecycle.track { view(chunk.pos, discover = false) }
+    fun restoreView(chunk: ChunkAccess) = lifecycle.track { savedView(chunk).thenApply { it.starts } }
 
-    private fun view(target: ChunkPos, discover: Boolean) = cache.scope.future(queries) {
+    // Missing references mean no history. Never discover or regenerate a missing saved start.
+    private fun savedView(chunk: ChunkAccess): CompletableFuture<RemoteView> {
+        val origins = (chunk as LocalView).aspView().origins
+        if (origins.isEmpty()) return CompletableFuture.completedFuture(RemoteView.EMPTY)
+        val target = chunk.pos
+        return cache.scope.future(queries) {
+            val starts = origins.mapNotNull { origin ->
+                storage.load(origin.id, origin.pos)?.start?.takeIf { it.covers(target) }
+            }
+            RemoteView(origins, starts)
+        }
+    }
+
+    private fun prepareView(chunk: ChunkAccess) = cache.scope.future(queries) {
+        val target = chunk.pos
         val snapshot = catalog
         val candidates = linkedSetOf<Key>()
         for (origin in storage.at(target)) {
@@ -335,20 +358,23 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             val group = snapshot.savedGroup(origin.id)
             candidates.add(Key(group, origin.pos))
         }
-        if (discover) for (group in snapshot.groups) {
+        for (group in snapshot.groups) {
             if (!group.requiresExtendedReferences) continue
             origins.forEach(group.placement ?: continue, target, group.radius, minDistance = 9) { pos, _ ->
                 candidates.add(Key(group, pos))
             }
         }
-        candidates.map { key ->
+        val matches = candidates.map { key ->
             async {
                 val plan = request(key.group, key.pos).await()
-                val consume = discover && plan.start.covers(target)
-                val resolved = storage.resolve(key.id, key.pos, plan, consume)
-                resolved.start.takeIf { it.covers(target) }
+                val resolved = storage.resolve(key.id, key.pos, plan, plan.start.covers(target))
+                if (resolved.start.covers(target)) Origin(key.id, key.pos) to resolved.start else null
             }
         }.awaitAll().filterNotNull()
+        if (matches.isEmpty()) RemoteView.EMPTY else {
+            val (origins, starts) = matches.unzip()
+            RemoteView(origins, starts)
+        }
     }
 
     private fun StructureStart.covers(target: ChunkPos) = isValid && boundingBox.intersects(

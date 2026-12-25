@@ -28,6 +28,8 @@ import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 import java.lang.ref.WeakReference
 
+data class Origin(val id: ResourceLocation, val pos: ChunkPos)
+
 /** Only layouts consumed by world generation are durable. Predictions and misses are session-local. */
 internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope) {
     private val log = org.slf4j.LoggerFactory.getLogger("async_structure_placer")
@@ -36,7 +38,6 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
         .resolve("async_structure_placer/v2")
         .resolve(Hashing.murmur3_128().hashLong(level.seed).toString())
 
-    data class Origin(val id: ResourceLocation, val pos: ChunkPos)
     private data class Entry(val origin: Origin, val x0: Int, val z0: Int, val x1: Int, val z1: Int) {
         val name get() = "${origin.pos.x}.${origin.pos.z}.$x0.$z0.$x1.$z1.nbt"
         fun covers(p: ChunkPos) = p.x in x0..x1 && p.z in z0..z1

@@ -14,6 +14,6 @@ abstract class FullChunkView {
     @Inject(method = "<init>(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/chunk/ProtoChunk;Lnet/minecraft/world/level/chunk/LevelChunk$PostLoadProcessor;)V",
             at = @At("RETURN"))
     private void asp$copyView(ServerLevel level, ProtoChunk proto, LevelChunk.PostLoadProcessor postLoad, CallbackInfo ci) {
-        ((LocalView) this).aspSetStarts(((LocalView) proto).aspStarts());
+        ((LocalView) this).aspSetView(((LocalView) proto).aspView());
     }
 }

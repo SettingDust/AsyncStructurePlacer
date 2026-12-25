@@ -17,6 +17,7 @@ import net.minecraft.world.level.chunk.status.ChunkPyramid;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 import settingdust.async_structure_placer.LocalView;
+import settingdust.async_structure_placer.RemoteView;
 import settingdust.async_structure_placer.WorldPlans;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -38,28 +39,31 @@ final class QueryChecks {
 
         // Do not promote the live target: FULL would itself require more neighbors.
         var proto = new ProtoChunk(target, UpgradeData.EMPTY, level, level.registryAccess().registryOrThrow(Registries.BIOME), null);
-        ((LocalView) proto).aspSetStarts(List.of(start));
+        ((LocalView) proto).aspSetView(((LocalView) generated).aspView());
         var full = new LevelChunk(level, proto, null);
         var proxy = new ImposterProtoChunk(full, false);
         checkRegion(level, full, start);
         checkRegion(level, proxy, start);
-        ((LocalView) full).aspSetStarts(List.of());
+        var history = new RemoteView(((LocalView) full).aspView().getOrigins(), List.of());
+        ((LocalView) full).aspSetView(history);
         try (var reloaded = new WorldPlans(level)) {
             var saved = reloaded.restoreView(proxy).join();
-            ((LocalView) proxy).aspSetStarts(saved);
+            ((LocalView) proxy).aspSetView(new RemoteView(history.getOrigins(), saved));
             var restored = saved.stream().filter(s -> s.getChunkPos().equals(origin) && s.getStructure() == start.getStructure())
                     .findFirst().orElseThrow();
             checkRegion(level, full, restored);
         }
-        verifyShutdown(level, target, start, true);
-        verifyShutdown(level, target, start, false);
+        verifyShutdown(level, target, start, history);
+        verifyShutdown(level, target, start, null);
         System.out.println("ASP_DRAIN_OK " + target);
         System.out.println("ASP_QUERIES_OK " + target);
     }
 
     private static void verifyShutdown(ServerLevel level, net.minecraft.world.level.ChunkPos target,
-                                       StructureStart expected, boolean restore) {
+                                       StructureStart expected, RemoteView history) {
+        boolean restore = history != null;
         var chunk = new ProtoChunk(target, UpgradeData.EMPTY, level, level.registryAccess().registryOrThrow(Registries.BIOME), null);
+        if (restore) ((LocalView) chunk).aspSetView(history);
         var plans = new WorldPlans(level);
         var job = FallbackOwners.cache(plans).getScope().getCoroutineContext().get(kotlinx.coroutines.Job.Key);
         var starts = new CompletableFuture<ChunkAccess>();
