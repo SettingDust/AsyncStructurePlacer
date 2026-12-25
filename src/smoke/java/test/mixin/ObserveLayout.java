@@ -23,10 +23,6 @@ abstract class ObserveLayout {
         if (test.RemoteTrial.ENABLED) test.RemoteTrial.generating((Structure)(Object)this, pos);
         boolean planning = valid instanceof settingdust.async_structure_placer.JigsawPlanner;
         if (test.DemandTrial.ENABLED) test.DemandTrial.observe((Structure)(Object)this, pos, planning);
-        if (Boolean.getBoolean("asp.mansionTrial") && (Object)this instanceof
-                net.minecraft.world.level.levelgen.structure.structures.WoodlandMansionStructure)
-            return test.MansionTrial.generate(pos, () -> original.call(
-                    registry, generator, biomes, state, templates, seed, pos, references, level, valid));
         var start = test.PredictionChecks.observe((Structure)(Object)this, pos, planning,
                 () -> CancellationChecks.observe(pos, () -> original.call(
                         registry, generator, biomes, state, templates, seed, pos, references, level, valid)));

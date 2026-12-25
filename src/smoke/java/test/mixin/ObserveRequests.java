@@ -6,18 +6,12 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.*;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import settingdust.async_structure_placer.PlanCache;
-import test.MansionTrial;
 
 @Mixin(value = PlanCache.class, remap = false)
-abstract class MansionCache {
-    @com.llamalad7.mixinextras.injector.ModifyReturnValue(method = "claim", at = @At("RETURN"), require = 1)
-    private Deferred<?> local(Deferred<?> task, Object key) {
-        return test.LocalMansions.claim(key, task);
-    }
-
+abstract class ObserveRequests {
     @Inject(method = "request(Ljava/lang/Object;ZLkotlin/jvm/functions/Function1;)Lkotlinx/coroutines/Deferred;",
             at = @At("RETURN"), require = 1)
     private void observe(Object key, boolean demand, Function1<?, ?> compute, CallbackInfoReturnable<Deferred<?>> ci) {
-        MansionTrial.request(key, demand, ci.getReturnValue());
+        test.ParallelVillages.request(key, demand, ci.getReturnValue());
     }
 }

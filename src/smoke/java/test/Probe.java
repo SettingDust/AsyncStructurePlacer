@@ -15,6 +15,13 @@ import net.minecraft.world.level.storage.LevelStorageSource;
 import settingdust.async_structure_placer.*;
 
 public class Probe implements PreLaunchEntrypoint {
+    public static volatile net.minecraft.world.level.levelgen.structure.StructureStart placementStart;
+    private static ChunkPos placementTarget;
+    public static volatile boolean pivotChecked, containerChecked;
+
+    public static boolean placing(Object start, ChunkPos pos) {
+        return start == placementStart && pos.equals(placementTarget);
+    }
     public static volatile ChunkPos delayed;
     public static volatile boolean checked;
 
@@ -272,19 +279,17 @@ public class Probe implements PreLaunchEntrypoint {
             var suite = Files.createTempDirectory(Path.of("."), "test-");
             System.out.println("ASP_SMOKE_DIR " + suite.toAbsolutePath());
             int worlds = RemoteTrial.ENABLED ? 6 : DemandTrial.ENABLED ? 4
-                    : LocalMansions.ENABLED ? LocalMansions.Mode.values().length
-                    : MansionTrial.ENABLED ? 3 : RecoveryTrial.ENABLED ? RecoveryTrial.modes().length : 1;
+                    : RecoveryTrial.ENABLED ? RecoveryTrial.modes().length : 1;
             for (int round = 1; round <= worlds; round++) runWorld(round, suite.resolve("round-" + round));
             if (RemoteTrial.ENABLED) {
                 var history = suite.resolve("history");
                 for (int round = 7; round <= 9; round++) runWorld(round, history);
                 runWorld(10, suite.resolve("round-10"));
             }
-            // Recovery and mansion fixtures copy layouts from earlier rounds.
+            // Recovery fixtures copy layouts from earlier rounds.
             try (var paths = Files.walk(suite)) {
                 for (var path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) Files.delete(path);
             }
-            if (MansionTrial.ENABLED) System.out.println("ASP_MANSION_OK");
             if (RecoveryTrial.ENABLED) System.out.println("ASP_RECOVERY_OK");
         } catch (Exception exception) { throw new RuntimeException(exception); }
     }
@@ -306,9 +311,8 @@ public class Probe implements PreLaunchEntrypoint {
             Files.writeString(pack.resolve("pack.mcmeta"), """
                 {"pack":{"pack_format":48,"description":"test"}}
                 """);
-            if (MansionTrial.ENABLED) MansionTrial.prepare(round, access.getLevelPath(net.minecraft.world.level.storage.LevelResource.ROOT));
             if (JigsawBaseline.ENABLED) JigsawBaseline.pack(pack);
-            else if (!CandidateSurvey.ENABLED && !MansionTrial.ENABLED) {
+            else if (!CandidateSurvey.ENABLED) {
                 try (var input = Probe.class.getResourceAsStream("/village.json")) {
                     Files.copy(input, structure, StandardCopyOption.REPLACE_EXISTING);
                 }
@@ -334,10 +338,6 @@ public class Probe implements PreLaunchEntrypoint {
                 var level = server.overworld();
                 if (JigsawBaseline.ENABLED) {
                     JigsawBaseline.run(level);
-                    return;
-                }
-                if (MansionTrial.ENABLED) {
-                    MansionTrial.run(level);
                     return;
                 }
                 if (DemandTrial.ENABLED) {
@@ -427,7 +427,19 @@ public class Probe implements PreLaunchEntrypoint {
                 System.out.println("ASP_EDGE " + target + " origin=" + origin + " pieces=" + start.getPieces().size());
                 if (level.getChunkSource().getChunk(origin.x, origin.z, ChunkStatus.STRUCTURE_STARTS, false) != null)
                     throw new AssertionError("origin loaded during discovery");
-                var generated = level.getChunk(target.x, target.z, ChunkStatus.FEATURES);
+                var pieces = start.getPieces();
+                var clip = new net.minecraft.world.level.levelgen.structure.BoundingBox(target.getMinBlockX(),
+                    level.getMinBuildHeight(), target.getMinBlockZ(), target.getMaxBlockX(), level.getMaxBuildHeight()-1, target.getMaxBlockZ());
+                var candidates = ((IndexedStart) (Object) start).aspPieceIndex().candidates(pieces, clip);
+                if (candidates.isEmpty() || candidates.contains(pieces.getFirst())) throw new AssertionError("expected clipped root");
+                placementTarget = target;
+                pivotChecked = containerChecked = false;
+                placementStart = start;
+                net.minecraft.world.level.chunk.ChunkAccess generated;
+                try { generated = level.getChunk(target.x, target.z, ChunkStatus.FEATURES); }
+                finally { placementStart = null; }
+                if (!pivotChecked || !containerChecked) throw new AssertionError("missing indexed placement callbacks");
+                System.out.println("ASP_PLACEMENT_OK candidates=" + candidates.size() + " total=" + pieces.size());
                 long villageBlocks = BlockPos.betweenClosedStream(target.getMinBlockX(), level.getMinBuildHeight(), target.getMinBlockZ(),
                         target.getMaxBlockX(), level.getMinBuildHeight() + 64, target.getMaxBlockZ())
                     .map(generated::getBlockState)
@@ -440,6 +452,7 @@ public class Probe implements PreLaunchEntrypoint {
                 QueryChecks.verify(level, generated, start);
                 var center = level.getChunk(origin.x, origin.z, ChunkStatus.STRUCTURE_STARTS);
                 if (center.getStartForStructure(start.getStructure()) != start) throw new AssertionError("plan reuse");
+                ParallelVillages.verify(level, id, placement, village);
                 System.out.println("ASP_WORLDGEN_OK");
             }
         }

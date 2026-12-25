@@ -81,7 +81,7 @@ tasks.register<JavaExec>("worldgenSmoke") {
     require(listOf("route", "rangeTrial", "expiryTrial").none { providers.gradleProperty(it).isPresent }) {
         "Performance scenarios were removed. Use -PsmokeScenario=movement for the functional check."
     }
-    val scenarios = setOf("mansionTrial", "localMansions", "demandTrial", "candidateSurvey",
+    val scenarios = setOf("demandTrial", "candidateSurvey",
         "remoteTrial", "mixedTrial", "recoveryTrial", "movement", "jigsawBaseline")
     val selected = scenarios.filter { providers.gradleProperty(it).isPresent } +
         listOfNotNull(providers.gradleProperty("smokeScenario").orNull)
@@ -89,12 +89,9 @@ tasks.register<JavaExec>("worldgenSmoke") {
     val scenario = selected.singleOrNull() ?: "default"
     require(scenario == "default" || scenario in scenarios) { "Unknown smoke scenario: $scenario" }
     if (scenario != "default") systemProperty("asp.$scenario", true)
-    val mansion = scenario in setOf("mansionTrial", "localMansions")
-    if (mansion) {
-        systemProperty("asp.mansionTrial", true)
-        maxHeapSize = "8g"
-    }
-    systemProperty("asp.normalTerrain", mansion || scenario == "candidateSurvey" || scenario == "jigsawBaseline")
+    // Two paused village expansions must leave a worker available for STARTS preparation.
+    else systemProperty("kotlinx.coroutines.scheduler.core.pool.size", 4)
+    systemProperty("asp.normalTerrain", scenario == "candidateSurvey" || scenario == "jigsawBaseline")
     if (scenario == "jigsawBaseline") {
         classpath = classpath.filter { !it.name.contains("structure-layout-optimizer") }
     }

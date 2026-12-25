@@ -15,9 +15,8 @@ public final class SmokeMixins implements IMixinConfigPlugin {
         if (Boolean.getBoolean("asp.remoteTrial"))
             mixins.addAll(List.of("NoPrediction", "ObserveStartInstall", "ReloadWindow", "LocalStarts"));
         if (Boolean.getBoolean("asp.recoveryTrial")) mixins.add("FailProfile");
-        mixins.addAll(List.of("DelayView", "ObserveLayout", "PauseExpansion"));
-        if (Boolean.getBoolean("asp.mansionTrial"))
-            mixins.addAll(List.of("MansionCatalog", "MansionFoundation", "MansionCache"));
+        mixins.addAll(List.of("DelayView", "ObserveLayout", "PauseExpansion", "ObserveRequests"));
+        mixins.add("ObservePlacement");
         System.out.println("ASP_SMOKE_MIXINS EnableStructures " + String.join(" ", mixins));
         return mixins;
     }

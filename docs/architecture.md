@@ -40,7 +40,7 @@ Fabric 1.21.1 每 20 tick 采集玩家位置。在影响半径之外提前搜索
 
 用 `-PsmokeScenario=<名称>` 选择一组独立检查。`candidateSurvey` 对照原版候选，`movement` 验证玩家移动触发预测，`remoteTrial` 在关闭预测时验证远端放置、跨重载的布局归属和跨开服的引用历史，另用独立世界验证模板刷新后旧预测及目录失效，`recoveryTrial` 和 `mixedTrial` 验证存档恢复及集合变化。
 
-`demandTrial` 对照本地 Jigsaw 有无预测时的加权回退。全部候选失败的预测只在 STARTS 发布时过滤目标集合，同位置的独立矿井仍由原版生成。`mansionTrial` 和 `localMansions` 仅在测试中为府邸开启规划，分别验证放置和本地复用。
+`demandTrial` 对照本地 Jigsaw 有无预测时的加权回退。全部候选失败的预测只在 STARTS 发布时过滤目标集合，同位置的独立矿井仍由原版生成。
 成功后清理本次测试世界，失败时保留现场。
 
 ASP 在共享规划中用 `JigsawPlanner` 包装生物群系判定器，标记本次 `Structure.generate` 调用。`JigsawStructure.findGenerationPoint` 只为带标记的上下文切换到独立根生成，原版仍负责生物群系检查和起点组装。`JigsawExpansion` 在每个父部件展开前检查规划协程的取消状态。普通回退和命令沿用原版。仅优化原版 `JigsawPlacement` 的模组不会加速独立展开。
