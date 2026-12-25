@@ -9,6 +9,7 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.IntTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.resources.ResourceLocation;
@@ -48,7 +49,7 @@ public final class RemoteTrial {
 
     static void run(ServerLevel level, int round) throws Exception {
         village = level.registryAccess().registryOrThrow(Registries.STRUCTURE).get(ResourceLocation.withDefaultNamespace("village_plains"));
-        if (round >= 7) {
+        if (round >= 7 && round <= 9) {
             history(level, round);
             return;
         }
@@ -61,6 +62,10 @@ public final class RemoteTrial {
         }
         if (loaded(level) || plans.isReady(SET, ORIGIN) || level.getSeed() != 0) throw new AssertionError("warm origin");
         generated.set(0);
+        if (round == 10) {
+            reloadWindow(level);
+            return;
+        }
         if (round > 4) {
             race(level, root, round == 6);
             return;
@@ -178,7 +183,8 @@ public final class RemoteTrial {
         var server = level.getServer();
         var key = ResourceLocation.parse(layout.getList("Children", 10).getCompound(0)
                 .getCompound("pool_element").getString("location"));
-        var template = level.getStructureManager().get(key).orElseThrow().save(new CompoundTag());
+        var template = level.getStructureManager().get(key).orElseThrow().save(new CompoundTag()).copy();
+        if (reloadLevel != null) template.getList("size", 3).set(0, IntTag.valueOf(128));
         for (var block : template.getList("blocks", 10)) {
             var nbt = ((CompoundTag) block).getCompound("nbt");
             if (nbt.contains("pool")) nbt.putString("pool", "minecraft:empty");
@@ -188,6 +194,53 @@ public final class RemoteTrial {
         Files.createDirectories(file.getParent());
         NbtIo.writeCompressed(template, file);
         server.reloadResources(server.getPackRepository().getSelectedIds()).join();
+    }
+
+    private static volatile ServerLevel reloadLevel;
+
+    public static boolean predictingDuringReload() { return reloadLevel != null; }
+
+    private static void checkRadius(WorldPlans plans, int expected) throws ReflectiveOperationException {
+        var field = WorldPlans.class.getDeclaredField("catalog");
+        field.setAccessible(true);
+        var groups = (Map<?, ?>) Probe.read(field.get(plans), "getPredicted");
+        var radius = (int) Probe.read(groups.get(SET), "getRadius");
+        if (radius != expected) throw new AssertionError("village radius=" + radius + " expected=" + expected);
+    }
+
+    public static void beforeTemplateClear() throws Exception {
+        var level = reloadLevel;
+        if (level == null) return;
+        var plans = ((PlanOwner) level).aspPlans();
+        checkRadius(plans, 18);
+        plans.predict(Set.of(ORIGIN));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (!plans.isReady(SET, ORIGIN)) {
+            if (System.nanoTime() - deadline >= 0) throw new AssertionError("reload prediction timeout");
+            Thread.sleep(10);
+        }
+        var start = gate.layout.getNow(null);
+        if (start == null || start.getPieces().size() != 1696) throw new AssertionError("old prediction");
+        reloadLevel = null;
+    }
+
+    private static void reloadWindow(ServerLevel level) throws Exception {
+        gate = new Gate();
+        gate.release.complete(null);
+        reloadLevel = level;
+        try {
+            reload(level, baseline);
+            if (reloadLevel != null) throw new AssertionError("missed template reload");
+        } finally {
+            reloadLevel = null;
+            gate = null;
+        }
+        var plans = ((PlanOwner) level).aspPlans();
+        if (plans.isReady(SET, ORIGIN)) throw new AssertionError("stale reload prediction");
+        checkRadius(plans, 21);
+        var start = level.getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.STRUCTURE_STARTS).getStartForStructure(village);
+        if (start == null || start.getPieces().size() != 1) throw new AssertionError("stale village start");
+        System.out.println("ASP_REMOTE_RELOAD_WINDOW_OK radius=18->21 pieces=1696->1");
     }
 
     private static void race(ServerLevel level, Path root, boolean oldFirst) throws Exception {

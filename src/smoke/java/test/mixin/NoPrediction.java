@@ -10,7 +10,7 @@ import test.RemoteTrial;
 @Mixin(value = WorldPlans.class, remap = false)
 abstract class NoPrediction {
     @Inject(method = "predict", at = @At("HEAD"), cancellable = true, require = 1)
-    private void disable(CallbackInfo ci) { ci.cancel(); }
+    private void disable(CallbackInfo ci) { if (!RemoteTrial.predictingDuringReload()) ci.cancel(); }
 
     @Inject(method = "request", at = @At("HEAD"), require = 1)
     private void observe(@Coerce Object group, ChunkPos pos, boolean demand, CallbackInfoReturnable<?> ci) {

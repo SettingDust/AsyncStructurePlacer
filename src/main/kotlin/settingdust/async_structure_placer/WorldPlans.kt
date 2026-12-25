@@ -29,6 +29,10 @@ interface PlanOwner {
     fun aspPlans(): WorldPlans
 }
 
+interface TemplateVersion {
+    fun aspTemplateVersion(): Any
+}
+
 class RemoteView(origins: List<Origin>, starts: List<StructureStart>) {
     val origins = java.util.List.copyOf(origins)
     val starts = java.util.List.copyOf(starts)

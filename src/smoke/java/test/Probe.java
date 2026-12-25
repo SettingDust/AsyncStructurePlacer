@@ -283,6 +283,7 @@ public class Probe implements PreLaunchEntrypoint {
             if (RemoteTrial.ENABLED) {
                 var history = suite.resolve("history");
                 for (int round = 7; round <= 9; round++) runWorld(round, history);
+                runWorld(10, suite.resolve("round-10"));
             }
             // Recovery and mansion fixtures copy layouts from earlier rounds.
             try (var paths = Files.walk(suite)) {

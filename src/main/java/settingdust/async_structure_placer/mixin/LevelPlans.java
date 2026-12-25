@@ -7,21 +7,22 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import settingdust.async_structure_placer.PlanOwner;
+import settingdust.async_structure_placer.TemplateVersion;
 import settingdust.async_structure_placer.WorldPlans;
 
 @Mixin(ServerLevel.class)
 abstract class LevelPlans implements PlanOwner {
     @Unique private volatile WorldPlans asp$plans;
-    @Unique private Object asp$resources;
+    @Unique private Object asp$templateVersion;
     @Unique private boolean asp$closed;
 
     @Override public synchronized WorldPlans aspPlans() {
         if (asp$closed) throw new IllegalStateException("Level is closing");
         var level = (ServerLevel) (Object) this;
-        var resources = level.getServer().getResourceManager();
+        var version = ((TemplateVersion) level.getStructureManager()).aspTemplateVersion();
         if (asp$plans == null) asp$plans = new WorldPlans(level);
-        else if (resources != asp$resources) asp$plans.invalidatePredictions();
-        asp$resources = resources;
+        else if (version != asp$templateVersion) asp$plans.invalidatePredictions();
+        asp$templateVersion = version;
         return asp$plans;
     }
 
