@@ -1,10 +1,8 @@
 package test;
 
 import java.nio.file.*;
-import java.util.*;
-import java.util.concurrent.*;
-import java.util.function.Supplier;
-import kotlinx.coroutines.Deferred;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
@@ -12,214 +10,118 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
-import net.minecraft.world.level.levelgen.structure.*;
+import net.minecraft.world.level.levelgen.structure.Structure;
 import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext;
-import net.minecraft.world.level.levelgen.structure.placement.RandomSpreadStructurePlacement;
 import settingdust.async_structure_placer.*;
 
-/** One real STARTS request at a time. Only the selected overworld mansion key is intercepted. */
 public final class DemandTrial {
     public static final boolean ENABLED = Boolean.getBoolean("asp.demandTrial");
-    private static final Map<ChunkPos, Result> baseline = new HashMap<>();
-    private record Result(String order, CompoundTag tag) {}
-    private enum Case { OUTSIDE, VALID, INVALID, REPEAT, READY_INVALID, FAIL_BEFORE, FAIL_PROMOTED, FAIL_REQUIRED }
+    private static final ChunkPos POS = new ChunkPos(346, 5);
+    private static final ResourceLocation SET = ResourceLocation.withDefaultNamespace("villages");
+    private static final ChunkPos OUTSIDE = new ChunkPos(POS.x + 8, POS.z);
     private static volatile DemandTrial active;
-    private final ServerLevel level;
-    private final WorldPlans plans;
-    private final ChunkPos pos;
-    private final Case scenario;
-    private final boolean required;
-    private final CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
-    private final CountDownLatch registered = new CountDownLatch(1);
-    private final StringBuffer order = new StringBuffer();
-    private volatile Deferred<?> submitted, prediction, claimed;
-    private volatile boolean filtered, failed, checked;
-    private volatile boolean prepared;
-    private volatile Object reserved;
+    private static CompoundTag baseline;
 
-    static void pack(Path root) throws Exception {
-        var dir = root.resolve("data/minecraft/worldgen");
-        Files.createDirectories(dir.resolve("structure_set"));
-        Files.createDirectories(dir.resolve("structure"));
-        Files.writeString(dir.resolve("structure/reject.json"), """
-                {"type":"minecraft:woodland_mansion","biomes":"minecraft:the_end",
-                 "spawn_overrides":{},"step":"surface_structures"}
-                """);
-        Files.writeString(dir.resolve("structure_set/woodland_mansions.json"), """
-                {"placement":{"type":"minecraft:random_spread","salt":10387319,"spacing":80,
-                 "separation":20,"spread_type":"triangular"},
-                 "structures":[{"structure":"minecraft:reject","weight":7},{"structure":"minecraft:mansion","weight":1}]}
-                """);
-        // Independent vanilla set at every mansion candidate, including rejected origins.
-        Files.writeString(dir.resolve("structure/control_mine.json"), """
-                {"type":"minecraft:mineshaft","biomes":"#minecraft:is_overworld",
-                 "mineshaft_type":"normal","spawn_overrides":{},"step":"underground_structures"}
-                """);
-        Files.writeString(dir.resolve("structure_set/control_mines.json"), """
-                {"placement":{"type":"minecraft:random_spread","salt":10387319,"spacing":80,
-                 "separation":20,"spread_type":"triangular"},
-                 "structures":[{"structure":"minecraft:control_mine","weight":1}]}
-                """);
+    private final Structure reject, fallback, control;
+    private final StringBuffer attempts = new StringBuffer();
+    private volatile OriginFilter prepared;
+    private final Set<ResourceLocation> expected;
+
+    private DemandTrial(ServerLevel level, int round) {
+        expected = round == 4 ? Set.of(SET) : Set.of();
+        var registry = level.registryAccess().registryOrThrow(Registries.STRUCTURE);
+        reject = registry.get(ResourceLocation.withDefaultNamespace("reject"));
+        fallback = registry.get(ResourceLocation.withDefaultNamespace("small"));
+        control = registry.get(ResourceLocation.withDefaultNamespace("control_mine"));
     }
 
-    private DemandTrial(ServerLevel level, ChunkPos pos, Case scenario, boolean required) {
-        this.level = level;
-        plans = ((PlanOwner)level).aspPlans();
-        this.pos = pos;
-        this.scenario = scenario;
-        this.required = required;
-    }
-
-    private boolean matches(Object key) {
-        return key.getClass().getName().endsWith("WorldPlans$Key") && pos.equals(Probe.read(key, "getPos"))
-                && MansionTrial.SET.equals(Probe.read(key, "getId"));
-    }
-
-    static void request(Object key, boolean demand, Deferred<?> task) {
-        var t = active;
-        if (t == null || !t.matches(key)) return;
-        if (demand) t.submitted = task; else t.prediction = task;
-        if (!demand) t.registered.countDown();
-    }
-
-    public static Deferred<?> claim(Object key, Deferred<?> task) {
-        var t = active;
-        if (t == null || !t.matches(key)) return task;
-        t.claimed = task;
-        t.checked = true;
-        if (t.scenario != Case.OUTSIDE) t.reserved = key;
-        if (task != null) { t.release.countDown(); return task; }
-        if (!t.required) return null;
-        var group = Probe.read(key, "getGroup");
-        var placement = (RandomSpreadStructurePlacement)Probe.read(group, "getPlacement");
-        if (!placement.isStructureChunk(t.level.getChunkSource().getGeneratorState(), t.pos.x, t.pos.z)) return null;
-        try {
-            var request = WorldPlans.class.getDeclaredMethod("request", group.getClass(), ChunkPos.class, boolean.class);
-            request.setAccessible(true);
-            return (Deferred<?>)request.invoke(t.plans, group, t.pos, true);
-        } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+    // Flat worlds expose villages and strongholds. Give both sets the same placement.
+    static void pack(Path small, Path strongholds, int round) throws Exception {
+        var template = Files.readString(small);
+        Files.writeString(small.resolveSibling("reject.json"), template.replace("minecraft:plains", "minecraft:the_end"));
+        if (round > 2) {
+            var invalid = com.google.gson.JsonParser.parseString(template).getAsJsonObject();
+            invalid.addProperty("size", 0);
+            Files.writeString(small, invalid.toString());
+        }
+        Files.writeString(small.resolveSibling("control_mine.json"), """
+                {"type":"minecraft:mineshaft","biomes":"minecraft:plains","mineshaft_type":"normal",
+                 "spawn_overrides":{},"step":"underground_structures"}
+                """);
+        var set = """
+                {"placement":{"type":"minecraft:random_spread","salt":10387312,"spacing":34,"separation":8},
+                 "structures":[%s]}
+                """;
+        Files.writeString(strongholds, set.formatted("""
+                {"structure":"minecraft:control_mine","weight":1}
+                """));
+        Files.writeString(strongholds.resolveSibling("villages.json"), set.formatted("""
+                {"structure":"minecraft:reject","weight":7},{"structure":"minecraft:small","weight":1}
+                """));
     }
 
     public static <T> CompletableFuture<T> observeStarts(ChunkAccess chunk, CompletableFuture<T> future) {
-        var t = active;
-        if (t == null || !chunk.getPos().equals(t.pos)) return future;
-        return future.thenApply(starts -> {
-            if (!((OriginFilter)chunk).aspBlockedSets().isEmpty()) throw new AssertionError("filter before publication");
-            t.prepared = true;
-            return starts;
+        var trial = active;
+        if (trial == null || !POS.equals(chunk.getPos())) return future;
+        return future.thenApply(result -> {
+            var filter = (OriginFilter) chunk;
+            if (!filter.aspBlockedSets().isEmpty()) throw new AssertionError("filter before publication");
+            trial.prepared = filter;
+            return result;
         });
     }
 
-    private static void await(CountDownLatch latch) {
-        try {
-            if (!latch.await(60, TimeUnit.SECONDS)) throw new AssertionError("demand timeout");
-        } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new AssertionError(e); }
+    public static void observe(Structure structure, ChunkPos pos, boolean planning) {
+        var trial = active;
+        if (trial == null) return;
+        if (OUTSIDE.equals(pos) && (structure == trial.reject || structure == trial.fallback || structure == trial.control))
+            throw new AssertionError("generation outside placement");
+        if (!POS.equals(pos)) return;
+        if (structure == trial.reject) trial.attempts.append(planning ? "R" : "r");
+        if (structure == trial.fallback) trial.attempts.append(planning ? "F" : "f");
+        if (structure == trial.control) {
+            if (planning || trial.prepared == null || !trial.prepared.aspBlockedSets().equals(trial.expected))
+                throw new AssertionError("wrong filter during vanilla generation");
+            trial.attempts.append("c");
+        }
     }
 
-    public static StructureStart generate(Structure structure, ChunkPos pos, Supplier<StructureStart> original) {
-        var t = active;
-        if (t == null || !pos.equals(t.pos)) return original.get();
-        if (!t.failed && (t.scenario == Case.FAIL_BEFORE || t.scenario == Case.FAIL_PROMOTED ||
-                (t.scenario == Case.FAIL_REQUIRED && t.required))) {
-            t.entered.countDown();
-            await(t.release);
-            t.failed = true;
-            throw new IllegalStateException("intentional mansion planning fault " + t.scenario);
-        }
-        if (t.reserved != null && !FallbackOwners.blocks(t.plans, t.reserved)) throw new AssertionError("early release");
-        var id = t.level.registryAccess().registryOrThrow(Registries.STRUCTURE).getKey(structure);
-        t.order.append(id.getPath().equals("reject") ? "R" : "M");
-        return original.get();
+    static void run(ServerLevel level, int round) throws Exception {
+        var trial = new DemandTrial(level, round);
+        active = trial;
+        try { trial.check(level, round); } finally { active = null; }
     }
 
-    private void check(int round) {
-        active = this;
-        try {
-            boolean before = scenario == Case.FAIL_BEFORE, promoted = scenario == Case.FAIL_PROMOTED;
-            boolean ready = required && scenario == Case.READY_INVALID;
-            boolean control = scenario == Case.REPEAT || scenario == Case.READY_INVALID;
-            if (before || promoted) {
-                plans.predict(Set.of(pos));
-                await(registered);
-                await(entered);
-                if (before) {
-                    release.countDown();
-                    var done = new CountDownLatch(1);
-                    prediction.invokeOnCompletion(e -> { done.countDown(); return kotlin.Unit.INSTANCE; });
-                    await(done);
-                }
-            } else if (ready) {
-                plans.predict(Set.of(pos));
-                await(registered);
-                var done = new CountDownLatch(1);
-                prediction.invokeOnCompletion(e -> { done.countDown(); return kotlin.Unit.INSTANCE; });
-                await(done);
-                if (!plans.isReady(MansionTrial.SET, pos)) throw new AssertionError("invalid prediction not ready");
-            } else release.countDown();
-            if (level.getChunkSource().getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS, false) != null)
-                throw new AssertionError("warm origin " + pos);
-            var chunk = level.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS);
-            filtered = ((OriginFilter)chunk).aspBlockedSets().contains(MansionTrial.SET);
-            var mansion = level.registryAccess().registryOrThrow(Registries.STRUCTURE).get(ResourceLocation.withDefaultNamespace("mansion"));
-            var layout = chunk.getStartForStructure(mansion);
-            boolean valid = layout != null && layout.isValid();
-            var tag = valid ? layout.createTag(StructurePieceSerializationContext.fromLevel(level), pos) : null;
-            var result = new Result(order.toString(), tag);
-            boolean outside = scenario == Case.OUTSIDE, invalid = scenario == Case.INVALID || control;
-            var mine = level.registryAccess().registryOrThrow(Registries.STRUCTURE)
-                    .get(ResourceLocation.withDefaultNamespace("control_mine"));
-            var other = chunk.getStartForStructure(mine);
-            if ((other != null && other.isValid()) == outside) throw new AssertionError("control mine at " + pos);
-            if ((!required || promoted) && !outside && (reserved == null || !FallbackOwners.blocks(plans, reserved)))
-                throw new AssertionError("missing completed reservation " + scenario);
-            boolean submit = required && !outside && !promoted && !ready;
-            boolean fault = before || promoted || (scenario == Case.FAIL_REQUIRED && required);
-            if (!checked || !prepared || (submitted != null) != submit || failed != fault ||
-                    (claimed != null) != (promoted || ready) || ((promoted || ready) && claimed != prediction) ||
-                    (fault && !(before || promoted ? prediction : submitted).isCancelled()) ||
-                    valid != (!outside && !invalid) || filtered != (required && invalid) ||
-                    outside != order.isEmpty() || (invalid && order.length() != 2))
-                throw new AssertionError(scenario + " " + pos + " order=" + order + " valid=" + valid + " checked=" + checked + " filtered=" + filtered);
-            if (round == 1) baseline.put(pos, result);
-            var ref = baseline.get(pos);
-            String expected = ref.order;
-            if (!expected.equals(result.order) || !Objects.equals(ref.tag, tag)) throw new AssertionError("different " + scenario + " " + pos);
-        } finally { release.countDown(); active = null; }
-    }
-
-    static void run(ServerLevel level, int round, Path root) throws Exception {
-        boolean required = round == 2 || round == 3;
-        var generator = level.getChunkSource().getGenerator();
-        var state = level.getChunkSource().getGeneratorState();
-        var spread = (RandomSpreadStructurePlacement)level.registryAccess().registryOrThrow(Registries.STRUCTURE_SET)
-                .get(MansionTrial.SET).placement();
-        var mansion = level.registryAccess().registryOrThrow(Registries.STRUCTURE).get(ResourceLocation.withDefaultNamespace("mansion"));
-        var yes = new ArrayList<ChunkPos>();
-        var no = new ArrayList<ChunkPos>();
-        for (int i = 4; i < 516 && (yes.size() < 9 || no.size() < 8); i++) {
-            var p = spread.getPotentialStructureChunk(level.getSeed(), i * spread.spacing(), 0);
-            if (!spread.isStructureChunk(state, p.x, p.z)) continue;
-            var layout = mansion.generate(level.registryAccess(), generator, generator.getBiomeSource(),
-                    state.randomState(), level.getStructureManager(), level.getSeed(), p, 0, level, mansion.biomes()::contains);
-            (layout.isValid() ? yes : no).add(p);
+    private void check(ServerLevel level, int round) throws Exception {
+        boolean predicted = round % 2 == 0, valid = round <= 2;
+        var plans = ((PlanOwner) level).aspPlans();
+        var layouts = PredictionChecks.layouts(level);
+        if (predicted) {
+            plans.predict(Set.of(POS));
+            FallbackOwners.await(() -> plans.isReady(SET, POS), "prediction not ready");
+            plans.predict(Set.of());
+            if (!attempts.toString().equals("RF")) throw new AssertionError("prediction order " + attempts);
         }
-        if (yes.size() < 9 || no.size() < 8) throw new AssertionError("not enough origins " + yes.size());
-        var edge = yes.getFirst();
-        var outside = new ChunkPos(edge.x + 8, edge.z);
-        if (spread.isStructureChunk(state, outside.x, outside.z)) throw new AssertionError(outside);
-        new DemandTrial(level, outside, Case.OUTSIDE, required).check(round);
-        for (int i = 0; i < 6; i++) {
-            new DemandTrial(level, no.get(i), Case.INVALID, required).check(round);
-            new DemandTrial(level, yes.get(i), Case.VALID, required).check(round);
+        if (level.getChunkSource().getChunk(POS.x, POS.z, ChunkStatus.STRUCTURE_STARTS, false) != null)
+            throw new AssertionError("warm origin");
+        var chunk = level.getChunk(POS.x, POS.z, ChunkStatus.STRUCTURE_STARTS);
+        var start = chunk.getStartForStructure(fallback);
+        var mine = chunk.getStartForStructure(control);
+        var order = attempts.toString();
+        if (prepared != chunk || !prepared.aspBlockedSets().equals(expected)
+                || !(predicted ? order.equals("RFc") : order.equals("rfc") || order.equals("crf"))
+                || mine == null || !mine.isValid() || chunk.getStartForStructure(reject) != null
+                || (valid ? start == null || !start.isValid() : start != null))
+            throw new AssertionError("round=" + round + " order=" + order + " blocked=" + ((OriginFilter) chunk).aspBlockedSets());
+        if (valid) {
+            var tag = start.createTag(StructurePieceSerializationContext.fromLevel(level), POS);
+            if (!predicted) baseline = tag;
+            else if (!tag.equals(baseline)) throw new AssertionError("weighted fallback layout");
         }
-        new DemandTrial(level, no.get(6), Case.REPEAT, required).check(round);
-        new DemandTrial(level, no.get(7), Case.READY_INVALID, required).check(round);
-        for (var scenario : List.of(Case.FAIL_REQUIRED, Case.FAIL_BEFORE, Case.FAIL_PROMOTED)) {
-            int i = 6 + scenario.ordinal() - Case.FAIL_BEFORE.ordinal();
-            new DemandTrial(level, yes.get(i), scenario, required).check(round);
-        }
-        if (baseline.values().stream().noneMatch(r -> r.tag != null && r.order.equals("RM"))) throw new AssertionError("no fallback");
-        if (!MansionTrial.savedMansions(root).isEmpty()) throw new AssertionError("local mansion persisted");
-        System.out.println("ASP_DEMAND_OK round=" + round);
+        var outside = level.getChunk(OUTSIDE.x, OUTSIDE.z, ChunkStatus.STRUCTURE_STARTS);
+        if (!((OriginFilter) outside).aspBlockedSets().isEmpty() || !outside.getAllStarts().isEmpty())
+            throw new AssertionError("non-candidate filtered or populated");
+        if (!layouts.equals(PredictionChecks.layouts(level))) throw new AssertionError("local layout persisted");
+        System.out.println("ASP_DEMAND_OK round=" + round + " order=" + order + " blocked=" + expected);
     }
 }

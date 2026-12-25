@@ -10,15 +10,8 @@ import test.MansionTrial;
 
 @Mixin(value = PlanCache.class, remap = false)
 abstract class MansionCache {
-    @com.llamalad7.mixinextras.injector.ModifyReturnValue(method = "contains", at = @At("RETURN"), require = 1)
-    private boolean reserved(boolean present, Object key) {
-        if (present && test.LocalMansions.ENABLED) test.LocalMansions.observedPrediction(key);
-        return present;
-    }
-
     @com.llamalad7.mixinextras.injector.ModifyReturnValue(method = "claim", at = @At("RETURN"), require = 1)
     private Deferred<?> local(Deferred<?> task, Object key) {
-        if (test.DemandTrial.ENABLED) return test.DemandTrial.claim(key, task);
         return test.LocalMansions.claim(key, task);
     }
 

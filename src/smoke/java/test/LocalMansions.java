@@ -19,29 +19,13 @@ import settingdust.async_structure_placer.*;
 /** One fresh server per path. Never wait for a worker while holding the cache monitor. */
 public final class LocalMansions {
     public static final boolean ENABLED = Boolean.getBoolean("asp.localMansions");
-    enum Mode { VANILLA, READY, PROMOTE, MISS, REQUIRED, CANCEL, PAIR, WAITER_RETRY, RESERVED, FAIL_RETRY, CANCEL_RETRY }
+    enum Mode { VANILLA, READY, MISS, REQUIRED, CANCEL, PAIR }
     private static volatile LocalMansions active;
     private final Mode mode;
     private final ChunkPos a;
     private final WorldPlans plans;
     private final CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
     private final CountDownLatch pair = new CountDownLatch(2);
-    private final CountDownLatch predictionChecked = new CountDownLatch(1);
-    private volatile CompletableFuture<?> starts;
-    private volatile Object reserved;
-    private volatile CountDownLatch after;
-
-    public static void observed(ChunkPos pos, CompletableFuture<?> future) {
-        var t = active;
-        if (t != null && t.a.equals(pos)) t.starts = future;
-    }
-
-    public static void observedPrediction(Object key) {
-        var t = active;
-        if (t == null || !key.equals(t.reserved)) return;
-        if (t.after != null) t.after.countDown();
-        t.predictionChecked.countDown();
-    }
     private final AtomicInteger attempts = new AtomicInteger(), claims = new AtomicInteger();
     private volatile Deferred<?> prediction, claimed, required;
     private volatile StructureStart generated;
@@ -74,12 +58,6 @@ public final class LocalMansions {
         if (t == null || !t.target(key)) return task;
         t.claims.incrementAndGet();
         t.claimed = task;
-        if (task == null) t.reserved = key;
-        if (t.mode == Mode.PROMOTE) {
-            // Expire the player snapshot after the real claim, before generation resumes.
-            t.plans.predict(Set.of());
-            t.release.countDown();
-        }
         if (t.mode != Mode.REQUIRED || task != null) return task;
         // Test only. The production Group type and request method are private.
         try {
@@ -112,18 +90,11 @@ public final class LocalMansions {
             return t.other;
         }
         int attempt = t.attempts.incrementAndGet();
-        if (t.mode == Mode.RESERVED) {
-            if (attempt != 1 || t.claims.get() != 1 || t.claimed != null || t.prediction != null)
-                throw new AssertionError("expected vanilla first");
-            if (!FallbackOwners.blocks(t.plans, t.reserved)) throw new AssertionError("unprotected vanilla");
-            t.plans.predict(Set.of(pos));
-            await(t.predictionChecked);
-        }
         t.first = Thread.currentThread();
         if (t.mode == Mode.PAIR) {
             t.pair.countDown();
             await(t.pair);
-        } else if (attempt == 1 && (t.mode == Mode.CANCEL || t.mode == Mode.PROMOTE)) {
+        } else if (attempt == 1 && t.mode == Mode.CANCEL) {
             t.entered.countDown();
             await(t.release);
         }
@@ -164,40 +135,17 @@ public final class LocalMansions {
         active = t;
         try {
             switch (t.mode) {
-                case WAITER_RETRY, FAIL_RETRY, CANCEL_RETRY -> {
-                    var blank = new net.minecraft.world.level.chunk.ProtoChunk(pos,
-                            net.minecraft.world.level.chunk.UpgradeData.EMPTY, level,
-                            level.registryAccess().registryOrThrow(Registries.BIOME), null);
-                    var outcome = new CompletableFuture<net.minecraft.world.level.chunk.ChunkAccess>();
-                    var entered = new CountDownLatch(1);
-                    var waiter = t.plans.generateStarts(blank, Runnable::run, starts -> { entered.countDown(); return outcome; });
-                    await(entered);
-                    if (t.mode == Mode.WAITER_RETRY && !waiter.cancel(false)) throw new AssertionError("waiter");
-                    if (t.reserved == null || !FallbackOwners.blocks(t.plans, t.reserved) || outcome.isDone())
-                        throw new AssertionError("unprotected underlying work");
-                    t.plans.predict(Set.of(pos));
-                    await(t.predictionChecked);
-                    if (t.mode == Mode.FAIL_RETRY) outcome.completeExceptionally(new IllegalStateException("test"));
-                    else outcome.cancel(false);
-                    if (!waiter.isCompletedExceptionally() || FallbackOwners.blocks(t.plans, t.reserved) || t.prediction != null)
-                        throw new AssertionError("owner leak");
-                    t.plans.predict(Set.of());
-                    t.plans.predict(Set.of(pos));
-                    t.ready(pos);
-                }
                 case READY -> { t.plans.predict(Set.of(pos)); t.ready(pos); }
-                case PROMOTE, CANCEL -> {
+                case CANCEL -> {
                     t.plans.predict(Set.of(pos));
                     await(t.entered);
-                    if (t.mode == Mode.CANCEL) {
-                        t.plans.predict(Set.of());
-                        if (!t.prediction.isCancelled()) throw new AssertionError("not expired");
-                        var done = new CountDownLatch(1);
-                        t.prediction.invokeOnCompletion(error -> { done.countDown(); return kotlin.Unit.INSTANCE; });
-                        t.release.countDown();
-                        await(done);
-                        if (t.plans.isReady(MansionTrial.SET, pos)) throw new AssertionError("cancelled result cached");
-                    }
+                    t.plans.predict(Set.of());
+                    if (!t.prediction.isCancelled()) throw new AssertionError("not expired");
+                    var done = new CountDownLatch(1);
+                    t.prediction.invokeOnCompletion(error -> { done.countDown(); return kotlin.Unit.INSTANCE; });
+                    t.release.countDown();
+                    await(done);
+                    if (t.plans.isReady(MansionTrial.SET, pos)) throw new AssertionError("cancelled result cached");
                 }
                 case PAIR -> {
                     t.locateSecond(level, mansion);
@@ -215,22 +163,9 @@ public final class LocalMansions {
             if (level.getChunkSource().getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS, false) != null)
                 throw new AssertionError("preloaded origin");
             var start = level.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS).getStartForStructure(mansion);
-            boolean hit = t.mode == Mode.READY || t.mode == Mode.PROMOTE || t.mode == Mode.PAIR;
-            boolean retry = t.mode == Mode.WAITER_RETRY || t.mode == Mode.FAIL_RETRY || t.mode == Mode.CANCEL_RETRY;
-            hit |= retry;
-            if (t.mode == Mode.RESERVED) {
-                FallbackOwners.check();
-                if (t.starts == null || !t.starts.isDone() || !FallbackOwners.blocks(t.plans, t.reserved))
-                    throw new AssertionError("completion");
-                t.after = new CountDownLatch(1);
-                t.plans.predict(Set.of());
-                t.plans.predict(Set.of(pos));
-                await(t.after);
-                t.plans.invalidatePredictions();
-                if (FallbackOwners.blocks(t.plans, t.reserved)) throw new AssertionError("reload leak");
-            }
+            boolean hit = t.mode == Mode.READY || t.mode == Mode.PAIR;
             if (start == null || start != t.generated || t.attempts.get() != (t.mode == Mode.CANCEL ? 2 : 1)
-                    || t.claims.get() != (t.mode == Mode.VANILLA ? 0 : retry ? 2 : 1)
+                    || t.claims.get() != (t.mode == Mode.VANILLA ? 0 : 1)
                     || (hit ? t.prediction == null || t.claimed != t.prediction || t.prediction.isCancelled() : t.claimed != null)
                     || (t.required != null) != (t.mode == Mode.REQUIRED)
                     || (t.prediction != null) != (hit || t.mode == Mode.CANCEL))

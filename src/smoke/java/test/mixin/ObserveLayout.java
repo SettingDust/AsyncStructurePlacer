@@ -21,16 +21,15 @@ abstract class ObserveLayout {
             LevelHeightAccessor level, Predicate<Holder<Biome>> valid, Operation<StructureStart> original) {
         if (test.RecoveryTrial.ENABLED) test.RecoveryTrial.observe(registry, (Structure)(Object)this, pos);
         if (test.RemoteTrial.ENABLED) test.RemoteTrial.generating((Structure)(Object)this, pos);
-        if (test.DemandTrial.ENABLED && (Object)this instanceof
-                net.minecraft.world.level.levelgen.structure.structures.WoodlandMansionStructure mansion)
-            return test.DemandTrial.generate(mansion, pos, () -> original.call(
-                    registry, generator, biomes, state, templates, seed, pos, references, level, valid));
+        boolean planning = valid instanceof settingdust.async_structure_placer.JigsawPlanner;
+        if (test.DemandTrial.ENABLED) test.DemandTrial.observe((Structure)(Object)this, pos, planning);
         if (Boolean.getBoolean("asp.mansionTrial") && (Object)this instanceof
                 net.minecraft.world.level.levelgen.structure.structures.WoodlandMansionStructure)
             return test.MansionTrial.generate(pos, () -> original.call(
                     registry, generator, biomes, state, templates, seed, pos, references, level, valid));
-        var start = CancellationChecks.observe(pos, () -> original.call(
-                registry, generator, biomes, state, templates, seed, pos, references, level, valid));
+        var start = test.PredictionChecks.observe((Structure)(Object)this, pos, planning,
+                () -> CancellationChecks.observe(pos, () -> original.call(
+                        registry, generator, biomes, state, templates, seed, pos, references, level, valid)));
         if (test.RemoteTrial.ENABLED) test.RemoteTrial.generated(start);
         return start;
     }

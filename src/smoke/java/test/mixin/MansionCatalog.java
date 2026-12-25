@@ -12,13 +12,6 @@ import test.MansionTrial;
 @Mixin(value = WorldPlans.class, remap = false)
 abstract class MansionCatalog {
 
-    @ModifyReturnValue(method = "prepareStarts", at = @At("RETURN"), require = 1)
-    private java.util.concurrent.CompletableFuture<?> observeStarts(java.util.concurrent.CompletableFuture<?> future,
-           net.minecraft.world.level.chunk.ChunkAccess chunk, settingdust.async_structure_placer.PlanCache<?, ?>.Starts owners,
-           @org.spongepowered.asm.mixin.injection.Coerce Object catalog) {
-        return test.DemandTrial.observeStarts(chunk, future);
-    }
-
     @ModifyReturnValue(method = "analyzeGroups", at = @At("RETURN"), require = 1)
     private List<?> control(List<?> groups) {
         return MansionTrial.planning() ? groups : List.of();
@@ -32,7 +25,7 @@ abstract class MansionCatalog {
         if ((boolean) args.get(4)) throw new AssertionError("production planned mansions");
         if (!MansionTrial.planning()) return;
         args.set(4, true);
-        if (!test.LocalMansions.ENABLED && !test.DemandTrial.ENABLED)
+        if (!test.LocalMansions.ENABLED)
             args.set(3, List.of(new StructureProfile(0, 144, new RootBounds(0, 0), 0, false)));
     }
 }

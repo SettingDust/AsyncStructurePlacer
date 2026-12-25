@@ -37,7 +37,7 @@ public final class MansionTrial {
     private static final Set<BlockPos> supports = new HashSet<>();
     private static final List<ChunkPos> samples = new ArrayList<>();
 
-    public static boolean planning() { return DemandTrial.ENABLED || round > 1; }
+    public static boolean planning() { return round > 1; }
 
     // Other supported sets (e.g. trial chambers) may legitimately persist in these worlds.
     static List<Path> savedMansions(Path root) throws java.io.IOException {
@@ -59,7 +59,6 @@ public final class MansionTrial {
         root = world.resolve("async_structure_placer/v2");
         footings.clear();
         calls.set(0);
-        if (DemandTrial.ENABLED) return;
         if (LocalMansions.ENABLED) return;
         if (mode != 3) return;
         var dir = Files.createDirectories(root.resolve(relative).getParent());
@@ -68,7 +67,6 @@ public final class MansionTrial {
     }
 
     public static void request(Object key, boolean required, Deferred<?> task) {
-        if (DemandTrial.ENABLED) { DemandTrial.request(key, required, task); return; }
         if (LocalMansions.ENABLED) { LocalMansions.request(key, required, task); return; }
         if (round != 2 || !key.getClass().getName().endsWith("WorldPlans$Key")) return;
         if (!SET.equals(Probe.read(key, "getId"))) return;
@@ -132,7 +130,6 @@ public final class MansionTrial {
     }
 
     static void run(ServerLevel level) throws Exception {
-        if (DemandTrial.ENABLED) { DemandTrial.run(level, round, root); return; }
         var mansion = level.registryAccess().registryOrThrow(Registries.STRUCTURE)
                 .get(ResourceLocation.withDefaultNamespace("mansion"));
         if (round == 1) locate(level, mansion);

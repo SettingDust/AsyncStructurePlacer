@@ -89,7 +89,7 @@ tasks.register<JavaExec>("worldgenSmoke") {
     val scenario = selected.singleOrNull() ?: "default"
     require(scenario == "default" || scenario in scenarios) { "Unknown smoke scenario: $scenario" }
     if (scenario != "default") systemProperty("asp.$scenario", true)
-    val mansion = scenario in setOf("mansionTrial", "localMansions", "demandTrial")
+    val mansion = scenario in setOf("mansionTrial", "localMansions")
     if (mansion) {
         systemProperty("asp.mansionTrial", true)
         maxHeapSize = "8g"

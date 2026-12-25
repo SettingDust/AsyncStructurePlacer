@@ -307,7 +307,6 @@ public class Probe implements PreLaunchEntrypoint {
                 {"pack":{"pack_format":48,"description":"test"}}
                 """);
             if (MansionTrial.ENABLED) MansionTrial.prepare(round, access.getLevelPath(net.minecraft.world.level.storage.LevelResource.ROOT));
-            if (DemandTrial.ENABLED) DemandTrial.pack(pack);
             if (JigsawBaseline.ENABLED) JigsawBaseline.pack(pack);
             else if (!CandidateSurvey.ENABLED && !MansionTrial.ENABLED) {
                 try (var input = Probe.class.getResourceAsStream("/village.json")) {
@@ -324,6 +323,7 @@ public class Probe implements PreLaunchEntrypoint {
                         {"structures":[{"structure":"minecraft:small","weight":1}],
                          "placement":{"type":"minecraft:random_spread","spacing":128,"separation":8,"salt":745}}
                         """);
+                if (DemandTrial.ENABLED) DemandTrial.pack(structure.resolveSibling("small.json"), smallSet, round);
                 if (RecoveryTrial.ENABLED) RecoveryTrial.prepare(RecoveryTrial.modes()[round - 1],
                         access.getLevelPath(net.minecraft.world.level.storage.LevelResource.ROOT), structure, smallSet);
             }
@@ -338,6 +338,10 @@ public class Probe implements PreLaunchEntrypoint {
                 }
                 if (MansionTrial.ENABLED) {
                     MansionTrial.run(level);
+                    return;
+                }
+                if (DemandTrial.ENABLED) {
+                    DemandTrial.run(level, round);
                     return;
                 }
                 if (CandidateSurvey.ENABLED) {
@@ -362,6 +366,7 @@ public class Probe implements PreLaunchEntrypoint {
                 }
                 verifySharing();
                 verifyPromotionFailure();
+                FallbackOwners.check();
                 verifyDispatch();
                 verifyPredictions();
                 verifyProfiles();
