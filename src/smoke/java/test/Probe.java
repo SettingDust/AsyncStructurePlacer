@@ -268,11 +268,6 @@ public class Probe implements PreLaunchEntrypoint {
     @Override public void onPreLaunch() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
-        verifySharing();
-        verifyPromotionFailure();
-        verifyDispatch();
-        verifyPredictions();
-        verifyProfiles();
         try {
             var suite = Files.createTempDirectory(Path.of("."), "test-");
             System.out.println("ASP_SMOKE_DIR " + suite.toAbsolutePath());
@@ -357,7 +352,6 @@ public class Probe implements PreLaunchEntrypoint {
                     RecoveryTrial.verify(RecoveryTrial.modes()[round - 1], level);
                     return;
                 }
-                LimitChecks.verify(level);
                 var state = level.getChunkSource().getGeneratorState();
                 var small = state.possibleStructureSets().stream().filter(s ->
                         s.unwrapKey().orElseThrow().location().getPath().equals("strongholds")).findFirst().orElseThrow().value();
@@ -366,6 +360,13 @@ public class Probe implements PreLaunchEntrypoint {
                     MovementChecks.run(level, placementSmall);
                     return;
                 }
+                verifySharing();
+                verifyPromotionFailure();
+                verifyDispatch();
+                verifyPredictions();
+                verifyProfiles();
+                LimitChecks.verify(level);
+
                 var smallPos = placementSmall.getPotentialStructureChunk(level.getSeed(), -1024, 0);
                 var blank = level.getChunk(smallPos.x, smallPos.z, ChunkStatus.EMPTY);
                 var local = small.structures().getFirst().structure().value();

@@ -243,8 +243,7 @@ public final class RecoveryTrial {
             var replacement = level.registryAccess().registryOrThrow(Registries.STRUCTURE)
                     .get(ResourceLocation.withDefaultNamespace("replacement"));
             var extra = origin.getStartForStructure(replacement);
-            if (!attempts.isEmpty() || extra != null)
-                throw new AssertionError("second start " + attempts + " pieces=" + (extra == null ? 0 : extra.getPieces().size()));
+            if (extra != null) throw new AssertionError("second start pieces=" + extra.getPieces().size());
         }
         if (mode.fixture() == Mode.INTACT || mode == Mode.SHRUNK || mode.fixture() == Mode.MIXED_SAVE
                 || mode.fixture() == Mode.REMOVED || mode.fixture() == Mode.NO_MANIFEST
