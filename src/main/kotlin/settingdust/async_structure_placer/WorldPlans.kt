@@ -9,6 +9,9 @@ import kotlinx.coroutines.future.future
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import net.minecraft.world.level.levelgen.structure.Structure
 import net.minecraft.world.level.levelgen.structure.structures.JigsawStructure
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.core.registries.Registries
@@ -95,6 +98,78 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     // Keep chunk orchestration responsive while both layout slots are computing.
     private val queries = Dispatchers.Default.limitedParallelism(2)
     private val storage = PlanStorage(level, cache.scope)
+
+    // Only overlapping sets share a decision. Keep vanilla iteration order inside each component.
+    private fun components(groups: List<Group>): Map<Group, List<Group>> {
+        val eligible = groups.filter { it.canPredict }
+        val byMember = mutableMapOf<Structure, MutableList<Group>>()
+        for (group in eligible) for (member in group.members) {
+            byMember.getOrPut(member) { mutableListOf() }.add(group)
+        }
+        val result = mutableMapOf<Group, List<Group>>()
+        for (root in eligible) {
+            if (root in result || root.members.none { byMember.getValue(it).size > 1 }) continue
+            val connected = mutableSetOf(root)
+            val queue = ArrayDeque(listOf(root))
+            while (queue.isNotEmpty()) {
+                for (member in queue.removeFirst().members) {
+                    for (next in byMember.getValue(member)) if (connected.add(next)) queue.add(next)
+                }
+            }
+            val ordered = eligible.filter { it in connected }
+            for (group in ordered) result[group] = ordered
+        }
+        return result
+    }
+
+    private val decisions = Array(64) { Mutex() }
+
+    private inner class OriginPlanner(val active: List<Group>, val pos: ChunkPos) {
+        suspend fun select(target: ChunkPos?, existing: Set<Structure> = emptySet()): Map<Group, PlanResult> {
+            if (active.isEmpty()) return emptyMap()
+            val plans = mutableMapOf<Group, PlanResult>()
+            // Never await a layout under the commit lock. A reload can change the winning prefix.
+            val lock = decisions[pos.hashCode() and 63]
+            while (true) {
+                val missing = lock.withLock {
+                    val saved = active.mapNotNull { g -> storage.load(g.id, pos)?.let { g to it } }.toMap()
+                    val selected = linkedMapOf<Group, PlanResult>()
+                    val seen = existing.toMutableSet()
+                    for ((index, group) in active.withIndex()) {
+                        val pinned = saved[group]
+                        val blocked = PlanResult(StructureStart.INVALID_START, group.id)
+                        if (group.members.any { it in existing } || (pinned == null && group.members.any { it in seen })) {
+                            selected[group] = blocked
+                            continue
+                        }
+                        val plan = pinned ?: plans[group] ?: return@withLock group
+                        val start = plan.start
+                        // A newly valid earlier winner must not invalidate a later consumed set.
+                        val conflict = pinned == null && start.isValid && active.drop(index + 1).any { later ->
+                            val winner = saved[later]?.start
+                            winner != null && winner.isValid && (start.structure in later.members || start.structure == winner.structure)
+                        }
+                        if (conflict) selected[group] = blocked else {
+                            selected[group] = plan
+                            if (start.isValid) seen.add(start.structure)
+                        }
+                    }
+                    val extended = active.any { it.requiresExtendedReferences || it in saved }
+                    return selected.mapValues { (g, plan) ->
+                        // A consumed local winner can suppress a distant structure after reload.
+                        val consume = if (target == null) extended else g.requiresExtendedReferences && plan.start.covers(target)
+                        if (plan.start.isValid && consume && g !in saved) storage.resolve(g.id, pos, plan, true) else plan
+                    }
+                }
+                plans[missing] = request(missing, pos).await()
+            }
+        }
+    }
+
+    private suspend fun activeGroups(component: List<Group>, pos: ChunkPos) = component.filter { group ->
+        storage.exists(group.id, pos) || group.placement?.let { origins.contains(it, pos) } == true
+    }
+
     private val lifecycle = StageLifecycle { cache.close() }
 
     private val predictions = Predictions<Key>(
@@ -106,8 +181,9 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
 
     private val predictedGroups get() = catalog.predicted
     private inner class Catalog {
-        private val analysis = lazy { analyzeGroups() }
-        val groups by analysis
+        private val analysis = lazy { analyzeGroups().let { it to components(it) } }
+        val groups get() = analysis.value.first
+        val shared get() = analysis.value.second
         val ready get() = analysis.isInitialized()
         private val byId by lazy { groups.associateBy { it.id } }
         // Storage already resolved these IDs against the registry, independently of placement.
@@ -195,6 +271,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     ) {
         val radius = profiles.maxOfOrNull { it.radius } ?: 0
         val requiresExtendedReferences = radius > 8
+        val members = set.structures().map { it.structure().value() }
     }
 
     private fun analyzeGroups() =
@@ -297,11 +374,23 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         // Never initialize the catalog or wait for its lazy lock on a generation worker.
         val mode = if (snapshot.ready) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT
         return cache.scope.future(queries, start = mode) {
-            val results = snapshot.atOrigin(storage.savedSetsAt(pos)).mapNotNull { group ->
-                if (group.set.structures().any { it.structure().value() in existing }) return@mapNotNull null
+            val saved = storage.savedSetsAt(pos)
+            val coordinated = snapshot.shared.values.distinct().mapNotNull { component ->
+                val active = activeGroups(component, pos)
+                if (active.size < 2) return@mapNotNull null
+                if (active.none { it.requiresExtendedReferences || it.id in saved }) {
+                    // Avoid installing any local winner ahead of an earlier vanilla set.
+                    for (group in active) owners.reserve(Key(group, pos))
+                    return@mapNotNull active to null
+                }
+                active to async { OriginPlanner(active, pos).select(null, existing).values }
+            }
+            val independent = snapshot.atOrigin(saved).mapNotNull { group ->
+                if (coordinated.any { group in it.first }) return@mapNotNull null
+                if (group.members.any { it in existing }) return@mapNotNull null
                 val extended = group.requiresExtendedReferences && group.placement != null && origins.contains(group.placement, pos)
                 // Saved layouts still own their origins after a datapack shrinks the set.
-                if (extended || storage.exists(group.id, pos)) {
+                if (extended || group.id in saved) {
                     async {
                         storage.resolve(group.id, pos, request(group, pos).await(), consume = extended)
                     }
@@ -321,6 +410,8 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                     }
                 }
             }.awaitAll()
+            val results = if (coordinated.isEmpty()) independent
+                else independent + coordinated.mapNotNull { it.second }.awaitAll().flatten()
             // Unknown origins block vanilla fallback without creating a cache entry for every chunk.
             val blocked = storage.unidentifiedSets() + results.mapNotNull { it.blockedSet }
             PreparedStarts(blocked, results.map { it.start })
@@ -366,7 +457,18 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                 candidates.add(Key(group, pos))
             }
         }
+        val shared = mutableMapOf<Pair<List<Group>, ChunkPos>, kotlinx.coroutines.Deferred<Map<Group, PlanResult>>>()
         val matches = candidates.map { key ->
+            val component = snapshot.shared[key.group]
+            if (component != null) {
+                val choice = shared.getOrPut(component to key.pos) {
+                    async { OriginPlanner(activeGroups(component, key.pos), key.pos).select(target) }
+                }
+                return@map async {
+                    val start = choice.await()[key.group]?.start
+                    if (start != null && start.covers(target)) Origin(key.id, key.pos) to start else null
+                }
+            }
             async {
                 val plan = request(key.group, key.pos).await()
                 val resolved = storage.resolve(key.id, key.pos, plan, plan.start.covers(target))

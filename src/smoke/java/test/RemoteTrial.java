@@ -62,6 +62,10 @@ public final class RemoteTrial {
         }
         if (loaded(level) || plans.isReady(SET, ORIGIN) || level.getSeed() != 0) throw new AssertionError("warm origin");
         generated.set(0);
+        if (round >= 13) {
+            sharedRace(level, root, round == 13);
+            return;
+        }
         if (round == 10) {
             reloadWindow(level);
             return;
@@ -241,6 +245,90 @@ public final class RemoteTrial {
         var start = level.getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.STRUCTURE_STARTS).getStartForStructure(village);
         if (start == null || start.getPieces().size() != 1) throw new AssertionError("stale village start");
         System.out.println("ASP_REMOTE_RELOAD_WINDOW_OK radius=18->21 pieces=1696->1");
+    }
+
+    static void sharedPack(Path structure, Path sets) throws Exception {
+        var set = """
+                {"placement":{"type":"minecraft:random_spread","salt":10387312,"spacing":34,"separation":8},
+                 "structures":[%s]}
+                """;
+        var entry = """
+                {"structure":"minecraft:%s","weight":%d}
+                """;
+        var small = entry.formatted("small", 1);
+        Files.writeString(sets, set.formatted(small));
+        Files.writeString(sets.resolveSibling("villages.json"),
+                set.formatted(entry.formatted("village_plains", 7) + "," + small));
+        Files.writeString(structure.resolveSibling("small.json"), """
+                {"type":"minecraft:jigsaw","biomes":"minecraft:plains","max_distance_from_center":48,"size":2,
+                 "start_height":{"absolute":0},"project_start_to_heightmap":"WORLD_SURFACE_WG",
+                 "start_jigsaw_name":"minecraft:probe_start","start_pool":"minecraft:probe_pool",
+                 "step":"surface_structures","spawn_overrides":{},"use_expansion_hack":false}
+                """);
+        var pool = sets.getParent().resolveSibling("template_pool").resolve("probe_pool.json");
+        Files.createDirectories(pool.getParent());
+        Files.writeString(pool, """
+                {"fallback":"minecraft:empty","elements":[{"weight":1,"element":{
+                 "element_type":"minecraft:single_pool_element","processors":"minecraft:empty","projection":"rigid",
+                 "location":"minecraft:village/plains/town_centers/plains_meeting_point_1"}}]}
+                """);
+    }
+
+    private static void sharedRace(ServerLevel level, Path root, boolean oldFirst) throws Exception {
+        var old = new Gate();
+        var fresh = new Gate();
+        var small = level.registryAccess().registryOrThrow(Registries.STRUCTURE)
+                .get(ResourceLocation.withDefaultNamespace("small"));
+        gate = old;
+        try {
+            var edge = request(level, new ChunkPos(345, 20), ChunkStatus.STRUCTURE_REFERENCES);
+            var large = await(level, old.layout);
+            if (large.getPieces().size() != 1696 || edge.isDone() || loaded(level)) throw new AssertionError("old request");
+            var key = ResourceLocation.withDefaultNamespace("village/plains/town_centers/plains_meeting_point_1");
+            var template = level.getStructureManager().get(key).orElseThrow().save(new CompoundTag()).copy();
+            for (var block : template.getList("blocks", 10)) {
+                var nbt = ((CompoundTag) block).getCompound("nbt");
+                if (nbt.contains("pool")) {
+                    nbt.putString("name", "minecraft:probe_start");
+                    break;
+                }
+            }
+            var server = level.getServer();
+            var file = server.getWorldPath(LevelResource.DATAPACK_DIR).resolve("extended/data/minecraft/structure")
+                    .resolve(key.getPath() + ".nbt");
+            Files.createDirectories(file.getParent());
+            NbtIo.writeCompressed(template, file);
+            server.reloadResources(server.getPackRepository().getSelectedIds()).join();
+            gate = fresh;
+            village = small;
+            var center = request(level, ORIGIN, ChunkStatus.STRUCTURE_STARTS);
+            var local = await(level, fresh.layout);
+            if (local.getPieces().size() != 19 || center.isDone() || !await(level, fresh.suspended))
+                throw new AssertionError("fresh request");
+            (oldFirst ? old : fresh).release.complete(null);
+            await(level, oldFirst ? edge : center);
+            (oldFirst ? fresh : old).release.complete(null);
+            var starts = await(level, center).getAllStarts();
+            var view = ((LocalView) await(level, edge)).aspStarts();
+            var winner = oldFirst ? large : local;
+            if (starts.size() != 1 || starts.get(winner.getStructure()) != winner
+                    || (oldFirst ? !view.equals(List.of(large)) : !view.isEmpty()))
+                throw new AssertionError("shared starts=" + starts + " view=" + view);
+            try (var files = Files.walk(root)) {
+                var saved = files.filter(p -> p.getFileName().toString().startsWith("346.5.")).toList();
+                var id = oldFirst ? "minecraft:villages" : "minecraft:strongholds";
+                if (saved.size() != 1 || !Files.readString(saved.getFirst().resolveSibling("set.txt")).equals(id)
+                        || !winner.createTag(StructurePieceSerializationContext.fromLevel(level), ORIGIN)
+                                .equals(NbtIo.readCompressed(saved.getFirst(), NbtAccounter.unlimitedHeap())))
+                    throw new AssertionError("shared disk " + saved);
+            }
+            System.out.printf("ASP_SHARED_RACE_OK oldFirst=%s pieces=%d remote=%d%n",
+                    oldFirst, winner.getPieces().size(), view.size());
+        } finally {
+            gate = null;
+            old.release.complete(null);
+            fresh.release.complete(null);
+        }
     }
 
     private static void race(ServerLevel level, Path root, boolean oldFirst) throws Exception {

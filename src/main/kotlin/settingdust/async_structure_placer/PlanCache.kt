@@ -40,10 +40,18 @@ internal class PlanCache<K, V>(
     inner class Starts(private val generation: MutableMap<K, Int>) {
         private val claims = mutableMapOf<K, Deferred<V>?>()
 
+        // Local sets sharing members must run together in vanilla order.
+        fun reserve(key: K) = synchronized(this@PlanCache) {
+            if (key !in claims) {
+                generation[key] = (generation[key] ?: 0) + 1
+                claims[key] = null
+            }
+        }
+
         // Reserve even a promoted task. Its failure can remove it from pending
         // before the awaiting coroutine hands the set back to vanilla.
         fun take(key: K): Deferred<V>? = synchronized(this@PlanCache) {
-            if (key !in claims) generation[key] = (generation[key] ?: 0) + 1
+            reserve(key)
             claim(key).also { claims[key] = it }
         }
 

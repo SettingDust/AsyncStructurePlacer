@@ -285,6 +285,7 @@ public class Probe implements PreLaunchEntrypoint {
                 var history = suite.resolve("history");
                 for (int round = 7; round <= 9; round++) runWorld(round, history);
                 runWorld(10, suite.resolve("round-10"));
+                for (int round = 11; round <= 14; round++) runWorld(round, suite.resolve("round-" + round));
             }
             // Recovery fixtures copy layouts from earlier rounds.
             try (var paths = Files.walk(suite)) {
@@ -327,6 +328,10 @@ public class Probe implements PreLaunchEntrypoint {
                         {"structures":[{"structure":"minecraft:small","weight":1}],
                          "placement":{"type":"minecraft:random_spread","spacing":128,"separation":8,"salt":745}}
                         """);
+                if (RemoteTrial.ENABLED) {
+                    SharedChain.pack(structure, smallSet, round);
+                    if (round >= 13) RemoteTrial.sharedPack(structure, smallSet);
+                }
                 if (DemandTrial.ENABLED) DemandTrial.pack(structure.resolveSibling("small.json"), smallSet, round);
                 if (RecoveryTrial.ENABLED) RecoveryTrial.prepare(RecoveryTrial.modes()[round - 1],
                         access.getLevelPath(net.minecraft.world.level.storage.LevelResource.ROOT), structure, smallSet);
@@ -349,7 +354,8 @@ public class Probe implements PreLaunchEntrypoint {
                     return;
                 }
                 if (RemoteTrial.ENABLED) {
-                    RemoteTrial.run(level, round);
+                    if (round == 11 || round == 12) SharedChain.run(level, round);
+                    else RemoteTrial.run(level, round);
                     return;
                 }
                 if (RecoveryTrial.ENABLED) {
