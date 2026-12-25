@@ -47,10 +47,13 @@ final class QueryChecks {
         var history = new RemoteView(((LocalView) full).aspView().getOrigins(), List.of());
         ((LocalView) full).aspSetView(history);
         try (var reloaded = new WorldPlans(level)) {
-            var saved = reloaded.restoreView(proxy).join();
-            ((LocalView) proxy).aspSetView(new RemoteView(history.getOrigins(), saved));
-            var restored = saved.stream().filter(s -> s.getChunkPos().equals(origin) && s.getStructure() == start.getStructure())
-                    .findFirst().orElseThrow();
+            reloaded.generateView(proxy, true, () -> CompletableFuture.completedFuture(proxy))
+                .orTimeout(30, TimeUnit.SECONDS).join();
+            var restored = ((LocalView) full).aspStarts().stream()
+                .filter(s -> s.getChunkPos().equals(origin) && s.getStructure() == start.getStructure())
+                .findFirst().orElseThrow();
+            if (restored.getPieces().size() != start.getPieces().size()) throw new AssertionError("reload");
+            Probe.verifyIndex(restored);
             checkRegion(level, full, restored);
         }
         verifyShutdown(level, target, start, history);

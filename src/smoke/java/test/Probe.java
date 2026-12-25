@@ -18,7 +18,7 @@ public class Probe implements PreLaunchEntrypoint {
     public static volatile ChunkPos delayed;
     public static volatile boolean checked;
 
-    private static void verifyIndex(net.minecraft.world.level.levelgen.structure.StructureStart start) {
+    static void verifyIndex(net.minecraft.world.level.levelgen.structure.StructureStart start) {
         var index = ((IndexedStart) (Object) start).aspPieceIndex();
         if (index == null) throw new AssertionError("missing piece index");
         var pieces = start.getPieces();
@@ -380,77 +380,61 @@ public class Probe implements PreLaunchEntrypoint {
                         s.unwrapKey().orElseThrow().location().getPath().equals("villages")).findFirst().orElseThrow();
                 var placement = (RandomSpreadStructurePlacement) villages.value().placement();
                 System.out.println("ASP_GENERATE " + server.getWorldData().worldGenOptions().generateStructures());
-                for (var e : villages.value().structures()) {
-                    var range = (JigsawStructureAccess) e.structure().value();
-                    if (e.structure().unwrapKey().orElseThrow().location().getPath().equals("village_plains")) {
-                        var profile = StructureProfile.Companion.analyze(level, e.structure().value(), range);
-                        if (profile.getDepth() != 24 || profile.getDistance() != 256 || profile.getMargin() != 12
-                                || profile.getRoot().getExtent() <= 0 || profile.getRadius() <= 16)
-                            throw new AssertionError("datapack profile " + profile);
-                    }
-                    System.out.println("ASP_RANGE " + e.structure().unwrapKey() + " " + ((JigsawStructureAccess) e.structure().value()).aspDistance());
+                var village = villages.value().structures().stream().map(e -> e.structure())
+                    .filter(holder -> holder.unwrapKey().orElseThrow().location().getPath().equals("village_plains"))
+                    .findFirst().orElseThrow().value();
+                var profile = StructureProfile.Companion.analyze(level, village, (JigsawStructureAccess) village);
+                if (profile.getDepth() != 24 || profile.getDistance() != 256 || profile.getMargin() != 12
+                        || profile.getRoot().getExtent() <= 0 || profile.getRadius() <= 16)
+                    throw new AssertionError("datapack profile " + profile);
+                var id = villages.unwrapKey().orElseThrow().location();
+                var origin = new ChunkPos(346, 5);
+                var target = new ChunkPos(356, 5);
+                if (level.getSeed() != 0 || !placement.isStructureChunk(state, origin.x, origin.z))
+                    throw new AssertionError("unexpected village fixture at " + origin);
+                PredictionChecks.verify(level, id, placement);
+                CancellationChecks.verify(level, origin);
+                var planner = ((PlanOwner) level).aspPlans();
+                planner.predict(java.util.Set.of(new ChunkPos(origin.x + 24, origin.z)));
+                long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(60);
+                while (!planner.isReady(id, origin)) {
+                    if (System.nanoTime() >= deadline) throw new AssertionError("prediction timeout");
+                    Thread.sleep(10);
                 }
-                PredictionChecks.verify(level, villages.unwrapKey().orElseThrow().location(), placement);
-                CancellationChecks.verify(level, placement.getPotentialStructureChunk(level.getSeed(), 10 * placement.spacing(), 0));
-                for (int i = 10; i < 30; i++) {
-                    var origin = placement.getPotentialStructureChunk(0, i * placement.spacing(), 0);
-                    var target = new ChunkPos(origin.x + 10, origin.z);
-                    if (i == 10) {
-                        var planner = ((PlanOwner) level).aspPlans();
-                        var id = villages.unwrapKey().orElseThrow().location();
-                        planner.predict(java.util.Set.of(new ChunkPos(origin.x + 24, origin.z)));
-                        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(60);
-                        while (!planner.isReady(id, origin)) {
-                            if (System.nanoTime() >= deadline) throw new AssertionError("prediction timeout");
-                            Thread.sleep(10);
-                        }
-                    }
-                    delayed = target;
-                    checked = false;
-                    var edge = level.getChunk(target.x, target.z, ChunkStatus.STRUCTURE_REFERENCES);
-                    if (!checked) throw new AssertionError("reference stage escaped delayed plan");
-                    delayed = null; // the separate disk restore below runs after publication
-                    var view = ((LocalView) edge).aspStarts();
-                    var match = view.stream().filter(s -> s.getChunkPos().equals(origin)).findFirst();
-                    if (match.isEmpty()) continue;
-                    var start = match.get();
-                    if (i == 10) {
-                        var gen = level.getChunkSource().getGenerator();
-                        var village = start.getStructure();
-                        var direct = village.generate(level.registryAccess(), gen, gen.getBiomeSource(),
-                                state.randomState(), server.getStructureManager(), level.getSeed(), origin, 0, level,
-                                village.biomes()::contains);
-                        var ctx = net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext.fromLevel(level);
-                        if (!start.createTag(ctx, origin).equals(direct.createTag(ctx, origin)))
-                            throw new AssertionError("predicted layout differs from direct generation");
-                        System.out.println("ASP_PREDICTION_OK " + origin);
-                    }
-                    verifyIndex(start);
-                    System.out.println("ASP_EDGE " + target + " origin=" + origin + " pieces=" + start.getPieces().size());
-                    try (var restored = new WorldPlans(level)) {
-                        var copy = restored.restoreView(edge).join().stream().filter(s -> s.getChunkPos().equals(origin)).findFirst().orElseThrow();
-                        if (copy.getPieces().size() != start.getPieces().size()) throw new AssertionError("reload");
-                        verifyIndex(copy);
-                    }
-                    if (level.getChunkSource().getChunk(origin.x, origin.z, ChunkStatus.STRUCTURE_STARTS, false) != null)
-                        throw new AssertionError("origin loaded during discovery");
-                    var generated = level.getChunk(target.x, target.z, ChunkStatus.FEATURES);
-                    long villageBlocks = BlockPos.betweenClosedStream(target.getMinBlockX(), level.getMinBuildHeight(), target.getMinBlockZ(),
-                            target.getMaxBlockX(), level.getMinBuildHeight() + 64, target.getMaxBlockZ())
-                        .map(generated::getBlockState)
-                        .filter(b -> b.is(net.minecraft.world.level.block.Blocks.DIRT_PATH)
-                            || b.is(net.minecraft.world.level.block.Blocks.OAK_PLANKS)
-                            || b.is(net.minecraft.world.level.block.Blocks.COBBLESTONE))
-                        .count();
-                    System.out.println("ASP_BLOCKS " + villageBlocks);
-                    if (villageBlocks == 0) continue;
-                    QueryChecks.verify(level, generated, start);
-                    var center = level.getChunk(origin.x, origin.z, ChunkStatus.STRUCTURE_STARTS);
-                    if (center.getStartForStructure(start.getStructure()) != start) throw new AssertionError("plan reuse");
-                    System.out.println("ASP_WORLDGEN_OK");
-                    return;
-                }
-                throw new AssertionError("no remote village");
+                delayed = target;
+                checked = false;
+                var edge = level.getChunk(target.x, target.z, ChunkStatus.STRUCTURE_REFERENCES);
+                if (!checked) throw new AssertionError("reference stage escaped delayed plan");
+                delayed = null;
+                var start = ((LocalView) edge).aspStarts().stream()
+                    .filter(s -> s.getChunkPos().equals(origin) && s.getStructure() == village)
+                    .findFirst().orElseThrow(() -> new AssertionError("missing remote village " + origin + " -> " + target));
+                var gen = level.getChunkSource().getGenerator();
+                var direct = village.generate(level.registryAccess(), gen, gen.getBiomeSource(),
+                        state.randomState(), server.getStructureManager(), level.getSeed(), origin, 0, level,
+                        village.biomes()::contains);
+                var ctx = net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext.fromLevel(level);
+                if (!start.createTag(ctx, origin).equals(direct.createTag(ctx, origin)))
+                    throw new AssertionError("predicted layout differs from direct generation");
+                System.out.println("ASP_PREDICTION_OK " + origin);
+                verifyIndex(start);
+                System.out.println("ASP_EDGE " + target + " origin=" + origin + " pieces=" + start.getPieces().size());
+                if (level.getChunkSource().getChunk(origin.x, origin.z, ChunkStatus.STRUCTURE_STARTS, false) != null)
+                    throw new AssertionError("origin loaded during discovery");
+                var generated = level.getChunk(target.x, target.z, ChunkStatus.FEATURES);
+                long villageBlocks = BlockPos.betweenClosedStream(target.getMinBlockX(), level.getMinBuildHeight(), target.getMinBlockZ(),
+                        target.getMaxBlockX(), level.getMinBuildHeight() + 64, target.getMaxBlockZ())
+                    .map(generated::getBlockState)
+                    .filter(b -> b.is(net.minecraft.world.level.block.Blocks.DIRT_PATH)
+                        || b.is(net.minecraft.world.level.block.Blocks.OAK_PLANKS)
+                        || b.is(net.minecraft.world.level.block.Blocks.COBBLESTONE))
+                    .count();
+                System.out.println("ASP_BLOCKS " + villageBlocks);
+                if (villageBlocks == 0) throw new AssertionError("no village blocks at " + target);
+                QueryChecks.verify(level, generated, start);
+                var center = level.getChunk(origin.x, origin.z, ChunkStatus.STRUCTURE_STARTS);
+                if (center.getStartForStructure(start.getStructure()) != start) throw new AssertionError("plan reuse");
+                System.out.println("ASP_WORLDGEN_OK");
             }
         }
     }

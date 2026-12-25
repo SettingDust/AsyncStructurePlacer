@@ -338,8 +338,6 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         }
     }
 
-    fun restoreView(chunk: ChunkAccess) = lifecycle.track { savedView(chunk).thenApply { it.starts } }
-
     // Missing references mean no history. Never discover or regenerate a missing saved start.
     private fun savedView(chunk: ChunkAccess): CompletableFuture<RemoteView> {
         val origins = (chunk as LocalView).aspView().origins
