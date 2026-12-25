@@ -285,7 +285,7 @@ public class Probe implements PreLaunchEntrypoint {
                 var history = suite.resolve("history");
                 for (int round = 7; round <= 9; round++) runWorld(round, history);
                 runWorld(10, suite.resolve("round-10"));
-                for (int round = 11; round <= 14; round++) runWorld(round, suite.resolve("round-" + round));
+                for (int round = 11; round <= 24; round++) runWorld(round, suite.resolve("round-" + round));
             }
             // Recovery fixtures copy layouts from earlier rounds.
             try (var paths = Files.walk(suite)) {
@@ -330,8 +330,10 @@ public class Probe implements PreLaunchEntrypoint {
                         """);
                 if (RemoteTrial.ENABLED) {
                     SharedChain.pack(structure, smallSet, round);
-                    if (round >= 13) RemoteTrial.sharedPack(structure, smallSet);
+                    if (round == 13 || round == 14) RemoteTrial.sharedPack(structure, smallSet);
+                    if (round >= 15) MixedSelection.pack(structure, smallSet, round);
                 }
+                if (Boolean.getBoolean("asp.mixedNoise")) MixedNoise.pack(structure, smallSet);
                 if (DemandTrial.ENABLED) DemandTrial.pack(structure.resolveSibling("small.json"), smallSet, round);
                 if (RecoveryTrial.ENABLED) RecoveryTrial.prepare(RecoveryTrial.modes()[round - 1],
                         access.getLevelPath(net.minecraft.world.level.storage.LevelResource.ROOT), structure, smallSet);
@@ -341,6 +343,10 @@ public class Probe implements PreLaunchEntrypoint {
                     ServerPacksSource.createPackRepository(access), List.of(dummy), new BlockPos(0, 80, 0))) {
                 server.initServer();
                 var level = server.overworld();
+                if (Boolean.getBoolean("asp.mixedNoise")) {
+                    MixedNoise.run(level);
+                    return;
+                }
                 if (JigsawBaseline.ENABLED) {
                     JigsawBaseline.run(level);
                     return;
@@ -355,6 +361,7 @@ public class Probe implements PreLaunchEntrypoint {
                 }
                 if (RemoteTrial.ENABLED) {
                     if (round == 11 || round == 12) SharedChain.run(level, round);
+                    else if (round >= 15) MixedSelection.run(level, round);
                     else RemoteTrial.run(level, round);
                     return;
                 }

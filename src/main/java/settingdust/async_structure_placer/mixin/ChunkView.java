@@ -5,9 +5,11 @@ import org.spongepowered.asm.mixin.Unique;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ImposterProtoChunk;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
+import net.minecraft.world.level.levelgen.structure.StructureSet.StructureSelectionEntry;
 import settingdust.async_structure_placer.LocalView;
 import settingdust.async_structure_placer.RemoteView;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import net.minecraft.resources.ResourceLocation;
 import settingdust.async_structure_placer.OriginFilter;
@@ -16,9 +18,15 @@ import settingdust.async_structure_placer.OriginFilter;
 abstract class ChunkView implements LocalView, OriginFilter {
     @Unique private volatile RemoteView asp$view = RemoteView.EMPTY;
     @Unique private volatile Set<ResourceLocation> asp$blocked = Set.of();
+    @Unique private volatile Map<ResourceLocation, StructureSelectionEntry> asp$winners = Map.of();
 
-    @Override public void aspBlockSets(Set<ResourceLocation> ids) {
+    @Override public void aspSelectSets(Set<ResourceLocation> ids, Map<ResourceLocation, StructureSelectionEntry> winners) {
+        asp$winners = Map.copyOf(winners);
         asp$blocked = Set.copyOf(ids);
+    }
+
+    @Override public Map<ResourceLocation, StructureSelectionEntry> aspVanillaWinners() {
+        return asp$winners;
     }
 
     @Override public Set<ResourceLocation> aspBlockedSets() {

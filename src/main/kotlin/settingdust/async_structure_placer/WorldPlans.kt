@@ -12,7 +12,7 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import net.minecraft.world.level.levelgen.structure.Structure
-import net.minecraft.world.level.levelgen.structure.structures.JigsawStructure
+import net.minecraft.world.level.levelgen.structure.structures.*
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.core.registries.Registries
 import net.minecraft.server.level.ServerLevel
@@ -51,14 +51,19 @@ interface LocalView {
     fun aspStarts(): List<StructureStart>
 }
 
-/** Per-origin exclusions for vanilla createStructures, never serialized as starts. */
+/** Per-origin selection for vanilla createStructures, never serialized as starts. */
 interface OriginFilter {
-    fun aspBlockSets(ids: Set<ResourceLocation>)
+    fun aspSelectSets(ids: Set<ResourceLocation>, winners: Map<ResourceLocation, StructureSet.StructureSelectionEntry>)
     fun aspBlockedSets(): Set<ResourceLocation>
+    fun aspVanillaWinners(): Map<ResourceLocation, StructureSet.StructureSelectionEntry>
 }
 
 // Any indexed save or completed rejection owns the set. A failed prediction leaves it to vanilla.
-internal data class PlanResult(val start: StructureStart, val blockedSet: ResourceLocation? = null)
+internal data class PlanResult(
+    val start: StructureStart,
+    val blockedSet: ResourceLocation? = null,
+    val vanillaWinner: Pair<ResourceLocation, StructureSet.StructureSelectionEntry>? = null
+)
 
 @Suppress("CAST_NEVER_SUCCEEDS") // IndexedStart is added by Mixin.
 internal fun StructureStart.indexed() = apply {
@@ -143,15 +148,16 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                             continue
                         }
                         val plan = pinned ?: plans[group] ?: return@withLock group
-                        val start = plan.start
+                        val chosen = plan.vanillaWinner?.second?.structure()?.value()
+                            ?: plan.start.takeIf { it.isValid }?.structure
                         // A newly valid earlier winner must not invalidate a later consumed set.
-                        val conflict = pinned == null && start.isValid && active.drop(index + 1).any { later ->
+                        val conflict = pinned == null && chosen != null && active.drop(index + 1).any { later ->
                             val winner = saved[later]?.start
-                            winner != null && winner.isValid && (start.structure in later.members || start.structure == winner.structure)
+                            winner != null && winner.isValid && (chosen in later.members || chosen == winner.structure)
                         }
                         if (conflict) selected[group] = blocked else {
                             selected[group] = plan
-                            if (start.isValid) seen.add(start.structure)
+                            if (chosen != null) seen.add(chosen)
                         }
                     }
                     val extended = active.any { it.requiresExtendedReferences || it in saved }
@@ -274,6 +280,27 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         val members = set.structures().map { it.structure().value() }
     }
 
+    // These exact vanilla classes defer building their pieces until after the biome check.
+    private fun canSelect(structure: Structure): Boolean = when (structure.javaClass) {
+        BuriedTreasureStructure::class.java,
+        DesertPyramidStructure::class.java,
+        EndCityStructure::class.java,
+        IglooStructure::class.java,
+        JungleTempleStructure::class.java,
+        NetherFortressStructure::class.java,
+        NetherFossilStructure::class.java,
+        OceanMonumentStructure::class.java,
+        OceanRuinStructure::class.java,
+        RuinedPortalStructure::class.java,
+        ShipwreckStructure::class.java,
+        StrongholdStructure::class.java,
+        SwampHutStructure::class.java,
+        WoodlandMansionStructure::class.java -> true
+        // A mineshaft builds its pieces during point discovery. Only a provable miss is safe.
+        MineshaftStructure::class.java -> generator.biomeSource.possibleBiomes().none(structure.biomes()::contains)
+        else -> false
+    }
+
     private fun analyzeGroups() =
         state.possibleStructureSets().mapNotNull { holder ->
             val id = holder.unwrapKey().orElse(null)?.location() ?: return@mapNotNull null
@@ -281,13 +308,11 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             val placement = set.placement() as? RandomSpreadStructurePlacement ?: return@mapNotNull null
             val members = set.structures()
             if (members.isEmpty()) return@mapNotNull null
-            // Weighted fallback can select any member. Keep unsupported sets for recovery only.
-            val supported = members.all {
-                val structure = it.structure().value()
-                structure.javaClass == JigsawStructure::class.java && structure is JigsawStructureAccess
-            }
+            val structures = members.map { it.structure().value() }
+            val jigsaws = structures.filter { it.javaClass == JigsawStructure::class.java && it is JigsawStructureAccess }
             val profiles = try {
-                if (supported) members.map { it.structure().value().jigsawProfile(level) } else emptyList()
+                if (jigsaws.isNotEmpty() && structures.all { s -> jigsaws.any { it === s } || canSelect(s) })
+                    jigsaws.map { it.jigsawProfile(level) } else emptyList()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -295,7 +320,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                     id, dimension, error)
                 return@mapNotNull Group(id, set, placement, emptyList(), canPredict = false)
             }
-            Group(id, set, placement, profiles, canPredict = supported)
+            Group(id, set, placement, profiles, canPredict = profiles.isNotEmpty())
         }.also { sets ->
             log.debug("[ASP] planner active dimension={} sets={}", dimension, sets.size)
         }
@@ -303,9 +328,9 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
     private fun request(group: Group, pos: ChunkPos, demand: Boolean = true) = cache.request(Key(group, pos), demand) {
         try {
             storage.load(group.id, pos)?.let { return@request it }
-            val start = generate(group, pos)
-            if (group.requiresExtendedReferences && start.isValid) start.indexed()
-            PlanResult(start, blockedSet = if (start.isValid) null else group.id)
+            val result = generate(group, pos)
+            if (group.requiresExtendedReferences && result.start.isValid) result.start.indexed()
+            result
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -314,7 +339,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         }
     }
 
-    private suspend fun generate(group: Group, pos: ChunkPos): StructureStart {
+    private suspend fun generate(group: Group, pos: ChunkPos): PlanResult {
         val entries = group.set.structures().toMutableList()
         val random = WorldgenRandom(LegacyRandomSource(0))
         random.setLargeFeatureSeed(state.levelSeed, pos.x, pos.z)
@@ -322,11 +347,21 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             currentCoroutineContext().ensureActive()
             var ticket = random.nextInt(entries.sumOf { it.weight() })
             val index = entries.indexOfFirst { ticket -= it.weight(); ticket < 0 }
-            val structure = entries.removeAt(index).structure().value()
+            val entry = entries.removeAt(index)
+            val structure = entry.structure().value()
             val biome = java.util.function.Predicate(structure.biomes()::contains)
-            val predicate = if (structure is JigsawStructureAccess) {
-                JigsawPlanner(structure, currentCoroutineContext().job, biome)
-            } else biome
+            if (structure !is JigsawStructureAccess) {
+                // Keep even impossible candidates in the draw until vanilla would remove them.
+                if (structure is MineshaftStructure) continue
+                val context = Structure.GenerationContext(
+                    level.registryAccess(), generator, generator.biomeSource, state.randomState(),
+                    level.structureManager, state.levelSeed, pos, level, biome
+                )
+                if (structure.findValidGenerationPoint(context).isEmpty) continue
+                // Leave the set unblocked so vanilla owns construction and publication.
+                return PlanResult(StructureStart.INVALID_START, vanillaWinner = group.id to entry)
+            }
+            val predicate = JigsawPlanner(structure, currentCoroutineContext().job, biome)
             val start = structure.generate(
                 level.registryAccess(), generator, generator.biomeSource, state.randomState(),
                 level.structureManager, state.levelSeed, pos, 0, level, predicate
@@ -334,13 +369,16 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             currentCoroutineContext().ensureActive()
             if (start.isValid) {
                 start.boundingBox // populate the lazy bounds before sharing
-                return start
+                return PlanResult(start)
             }
         }
-        return StructureStart.INVALID_START
+        return PlanResult(StructureStart.INVALID_START, group.id)
     }
 
-    private class PreparedStarts(val blocked: Set<ResourceLocation>, val starts: List<StructureStart>)
+    private class PreparedStarts(
+        val blocked: Set<ResourceLocation>, val starts: List<StructureStart>,
+        val winners: Map<ResourceLocation, StructureSet.StructureSelectionEntry>
+    )
 
     fun generateStarts(
         chunk: ChunkAccess,
@@ -351,7 +389,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         try {
             val prepared = prepareStarts(chunk, owners, snapshot)
             val publish = Function<PreparedStarts, CompletableFuture<ChunkAccess>> { result ->
-                (chunk as OriginFilter).aspBlockSets(result.blocked)
+                (chunk as OriginFilter).aspSelectSets(result.blocked, result.winners)
                 vanilla.apply(result.starts)
             }
             // A completed future runs inline. A pending one must return to the host scheduler.
@@ -414,7 +452,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                 else independent + coordinated.mapNotNull { it.second }.awaitAll().flatten()
             // Unknown origins block vanilla fallback without creating a cache entry for every chunk.
             val blocked = storage.unidentifiedSets() + results.mapNotNull { it.blockedSet }
-            PreparedStarts(blocked, results.map { it.start })
+            PreparedStarts(blocked, results.map { it.start }, results.mapNotNull { it.vanillaWinner }.toMap())
         }
     }
 

@@ -81,7 +81,7 @@ tasks.register<JavaExec>("worldgenSmoke") {
     require(listOf("route", "rangeTrial", "expiryTrial").none { providers.gradleProperty(it).isPresent }) {
         "Performance scenarios were removed. Use -PsmokeScenario=movement for the functional check."
     }
-    val scenarios = setOf("demandTrial", "candidateSurvey",
+    val scenarios = setOf("demandTrial", "candidateSurvey", "mixedNoise",
         "remoteTrial", "mixedTrial", "recoveryTrial", "movement", "jigsawBaseline")
     val selected = scenarios.filter { providers.gradleProperty(it).isPresent } +
         listOfNotNull(providers.gradleProperty("smokeScenario").orNull)
@@ -91,7 +91,7 @@ tasks.register<JavaExec>("worldgenSmoke") {
     if (scenario != "default") systemProperty("asp.$scenario", true)
     // Two paused village expansions must leave a worker available for STARTS preparation.
     else systemProperty("kotlinx.coroutines.scheduler.core.pool.size", 4)
-    systemProperty("asp.normalTerrain", scenario == "candidateSurvey" || scenario == "jigsawBaseline")
+    systemProperty("asp.normalTerrain", scenario in setOf("candidateSurvey", "jigsawBaseline", "mixedNoise"))
     if (scenario == "jigsawBaseline") {
         classpath = classpath.filter { !it.name.contains("structure-layout-optimizer") }
     }

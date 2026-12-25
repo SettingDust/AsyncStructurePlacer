@@ -178,13 +178,16 @@ public final class RecoveryTrial {
         }
         if (mode == Mode.REJECT_FIRST_DRAW || mode == Mode.VILLAGE_FIRST_DRAW || mode == Mode.FAILED_PROFILE) {
             var edge = level.getChunk(EDGE.x, EDGE.z, ChunkStatus.STRUCTURE_REFERENCES);
-            if (!attempts.isEmpty() || ((LocalView)edge).aspStarts().stream().anyMatch(s -> s.getStructure() == village))
-                throw new AssertionError("mixed set planned remotely: " + attempts);
+            boolean planned = mode != Mode.FAILED_PROFILE;
+            var remote = ((LocalView) edge).aspStarts().stream()
+                    .filter(s -> s.getStructure() == village && s.getChunkPos().equals(ORIGIN)).findFirst().orElse(null);
+            if ((remote != null) != planned || !(planned ? "V" : "").contentEquals(attempts))
+                throw new AssertionError("unexpected remote planning: " + attempts);
             var origin = level.getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.STRUCTURE_STARTS);
             var start = origin.getStartForStructure(village);
-            var expected = mode == Mode.REJECT_FIRST_DRAW ? "RV" : "V";
-            if (!expected.contentEquals(attempts) || start == null || start.getPieces().size() != pieces
-                    || Files.exists(root.resolve(relative))) throw new AssertionError("mixed fallback " + attempts);
+            if (!"V".contentEquals(attempts) || start == null || start.getPieces().size() != pieces
+                    || planned && start != remote || Files.exists(root.resolve(relative)) != planned)
+                throw new AssertionError("mixed fallback " + attempts);
             var context = net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext.fromLevel(level);
             if (!start.createTag(context, ORIGIN).equals(NbtIo.readCompressed(source, NbtAccounter.unlimitedHeap())))
                 throw new AssertionError("mixed layout differs from source");
