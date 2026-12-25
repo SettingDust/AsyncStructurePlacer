@@ -14,8 +14,13 @@ import java.util.concurrent.TimeUnit;
 final class PredictionChecks {
     static List<net.minecraft.world.level.levelgen.structure.StructureStart> starts(WorldPlans plans,
             net.minecraft.world.level.chunk.ChunkAccess chunk) {
+        return starts(plans, chunk, Runnable::run);
+    }
+
+    private static List<net.minecraft.world.level.levelgen.structure.StructureStart> starts(WorldPlans plans,
+            net.minecraft.world.level.chunk.ChunkAccess chunk, java.util.concurrent.Executor resume) {
         var result = new ArrayList<net.minecraft.world.level.levelgen.structure.StructureStart>();
-        plans.generateStarts(chunk, starts -> {
+        plans.generateStarts(chunk, resume, starts -> {
             result.addAll(starts);
             return java.util.concurrent.CompletableFuture.completedFuture(chunk);
         }).join();
@@ -47,7 +52,7 @@ final class PredictionChecks {
         if (level.getChunkSource().getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS, false) != null)
             throw new AssertionError("prediction loaded local origin");
         var blank = level.getChunk(pos.x, pos.z, ChunkStatus.EMPTY);
-        var predicted = starts(planner, blank).stream()
+        var predicted = starts(planner, blank, task -> { throw new AssertionError("ready prediction queued"); }).stream()
                 .filter(s -> s.isValid() && s.getStructure() == local).findFirst().orElseThrow();
         var actual = level.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS).getStartForStructure(local);
         if (actual != predicted) throw new AssertionError("local prediction regenerated");

@@ -12,12 +12,13 @@ public final class SmokeMixins implements IMixinConfigPlugin {
     @Override public List<String> getMixins() {
         var mixins = new ArrayList<String>();
         if (Boolean.getBoolean("asp.jigsawBaseline")) mixins.add("VanillaExpansion");
-        if (Boolean.getBoolean("asp.remoteTrial")) mixins.add("NoPrediction");
+        if (Boolean.getBoolean("asp.remoteTrial")) mixins.addAll(List.of("NoPrediction", "ObserveStartInstall"));
         if (Boolean.getBoolean("asp.recoveryTrial")) mixins.add("FailProfile");
         mixins.addAll(List.of("DelayView", "ObserveLayout", "PauseExpansion"));
         if (Boolean.getBoolean("asp.mansionTrial"))
             mixins.addAll(List.of("MansionCatalog", "MansionFoundation", "MansionCache"));
-        if (Boolean.getBoolean("asp.localMansions") || Boolean.getBoolean("asp.demandTrial"))
+        if (Boolean.getBoolean("asp.localMansions") || Boolean.getBoolean("asp.demandTrial")
+                || Boolean.getBoolean("asp.remoteTrial"))
             mixins.add("LocalStarts");
         System.out.println("ASP_SMOKE_MIXINS EnableStructures " + String.join(" ", mixins));
         return mixins;

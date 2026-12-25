@@ -72,17 +72,27 @@ final class QueryChecks {
                 return super.thenCombine(other, publish);
             }
         };
+        var queued = new CompletableFuture<Runnable>();
         var entered = new CompletableFuture<Void>();
-        var waiter = plans.generateStarts(chunk, ignored -> { entered.complete(null); return starts; });
-        entered.orTimeout(30, TimeUnit.SECONDS).join();
+        var waiter = plans.generateStarts(chunk, queued::complete, ignored -> {
+            entered.complete(null);
+            return starts;
+        });
+        // A cold preparation may finish before registration. Otherwise hold its publication across close.
+        CompletableFuture.anyOf(queued, entered).orTimeout(30, TimeUnit.SECONDS).join();
         var view = plans.generateView(chunk, restore, () -> refs);
         // Wait for the exact layout consumed by this stage, leaving vanilla pending.
         refs.layout.toCompletableFuture().copy().orTimeout(30, TimeUnit.SECONDS).join();
         plans.close();
         plans.close();
         if (!waiter.cancel(false)) throw new AssertionError("STARTS waiter already completed");
+        if (queued.isDone()) {
+            if (entered.isDone() || !job.isActive()) throw new AssertionError("early STARTS publication");
+            queued.join().run();
+            if (!entered.isDone()) throw new AssertionError("cancelled queued publication");
+        }
         try {
-            plans.generateStarts(chunk, ignored -> { throw new AssertionError("late generation"); });
+            plans.generateStarts(chunk, Runnable::run, ignored -> { throw new AssertionError("late generation"); });
             throw new AssertionError("accepted after shutdown");
         } catch (IllegalStateException expectedRejection) { /* admission closed */ }
         if (restore) starts.complete(chunk);

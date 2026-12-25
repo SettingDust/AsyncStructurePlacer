@@ -12,6 +12,7 @@ import net.minecraft.world.level.chunk.status.ChunkStatusTasks;
 import net.minecraft.world.level.chunk.status.WorldGenContext;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 import settingdust.async_structure_placer.PlanOwner;
+import settingdust.async_structure_placer.StartsExecutor;
 import java.util.concurrent.CompletableFuture;
 
 @Mixin(ChunkStatusTasks.class)
@@ -23,7 +24,11 @@ abstract class WorldgenTasks {
         if (!context.level().getServer().getWorldData().worldGenOptions().generateStructures()) {
             return original.call(context, step, cache, chunk);
         }
-        return ((PlanOwner) context.level()).aspPlans().generateStarts(chunk, starts -> {
+        var pos = chunk.getPos();
+        var holder = cache.get(pos.x, pos.z);
+        var map = context.level().getChunkSource().chunkMap;
+        java.util.concurrent.Executor resume = task -> StartsExecutor.execute(map, holder, task);
+        return ((PlanOwner) context.level()).aspPlans().generateStarts(chunk, resume, starts -> {
             for (StructureStart start : starts) {
                 if (start.isValid()) chunk.setStartForStructure(start.getStructure(), start);
             }

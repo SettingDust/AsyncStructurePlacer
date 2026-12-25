@@ -13,8 +13,7 @@ import test.MansionTrial;
 abstract class MansionCatalog {
 
     @ModifyReturnValue(method = "prepareStarts", at = @At("RETURN"), require = 1)
-    private java.util.concurrent.CompletableFuture<List<net.minecraft.world.level.levelgen.structure.StructureStart>>
-    observeStarts(java.util.concurrent.CompletableFuture<List<net.minecraft.world.level.levelgen.structure.StructureStart>> future,
+    private java.util.concurrent.CompletableFuture<?> observeStarts(java.util.concurrent.CompletableFuture<?> future,
            net.minecraft.world.level.chunk.ChunkAccess chunk, settingdust.async_structure_placer.PlanCache<?, ?>.Starts owners,
            @org.spongepowered.asm.mixin.injection.Coerce Object catalog) {
         return test.DemandTrial.observeStarts(chunk, future);

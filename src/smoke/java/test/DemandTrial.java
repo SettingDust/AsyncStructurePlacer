@@ -100,11 +100,11 @@ public final class DemandTrial {
         } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
     }
 
-    public static CompletableFuture<List<StructureStart>> observeStarts(ChunkAccess chunk, CompletableFuture<List<StructureStart>> future) {
+    public static <T> CompletableFuture<T> observeStarts(ChunkAccess chunk, CompletableFuture<T> future) {
         var t = active;
         if (t == null || !chunk.getPos().equals(t.pos)) return future;
         return future.thenApply(starts -> {
-            t.filtered = ((OriginFilter)chunk).aspBlockedSets().contains(MansionTrial.SET);
+            if (!((OriginFilter)chunk).aspBlockedSets().isEmpty()) throw new AssertionError("filter before publication");
             t.prepared = true;
             return starts;
         });
@@ -159,6 +159,7 @@ public final class DemandTrial {
             if (level.getChunkSource().getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS, false) != null)
                 throw new AssertionError("warm origin " + pos);
             var chunk = level.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_STARTS);
+            filtered = ((OriginFilter)chunk).aspBlockedSets().contains(MansionTrial.SET);
             var mansion = level.registryAccess().registryOrThrow(Registries.STRUCTURE).get(ResourceLocation.withDefaultNamespace("mansion"));
             var layout = chunk.getStartForStructure(mansion);
             boolean valid = layout != null && layout.isValid();

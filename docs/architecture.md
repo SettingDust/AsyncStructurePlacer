@@ -19,9 +19,9 @@ Fabric 1.21.1 每 20 tick 采集玩家位置。在影响半径之外提前搜索
 
 ## STARTS 回调线程
 
-`prepareStarts` 异步完成时，`thenCompose` 可能让原版 `createStructures` 在 ASP 协程线程上执行，连未参与预测的结构也会受影响。
+`prepareStarts` 计算布局和待过滤集合。目录尚未完成初始化时，准备工作在后台启动。目录就绪后尝试直接复用本地预测，若准备结果已完成，入口线程随即写入过滤集合、安装布局并调用原版生成。
 
-实验中，目录快照和布局均已就绪时，回调可留在入口线程。重载后若目录尚未就绪，立即执行会阻塞生成线程。挂起后可通过原版 `worldgenMailbox` 或 C2ME 0.4.0-alpha.0.30 的 `positionedExecutor` 恢复回调，后者无需重新申请 WORLDGEN 区域锁。生产代码尚未采用这两条恢复路径。
+准备结果仍在等待时，发布任务通过原版 `worldgenMailbox` 或 C2ME 的 `positionedExecutor` 按区块优先级恢复。原阶段 Future 覆盖排队、发布和原版回调，无需重新申请 WORLDGEN 区域锁。恢复到同一调度器不保证回到同一线程。已验证 C2ME 0.4.0-alpha.0.30，缺少对应接口时使用原版邮箱。
 
 ## 数据包范围
 

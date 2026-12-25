@@ -170,7 +170,7 @@ public final class LocalMansions {
                             level.registryAccess().registryOrThrow(Registries.BIOME), null);
                     var outcome = new CompletableFuture<net.minecraft.world.level.chunk.ChunkAccess>();
                     var entered = new CountDownLatch(1);
-                    var waiter = t.plans.generateStarts(blank, starts -> { entered.countDown(); return outcome; });
+                    var waiter = t.plans.generateStarts(blank, Runnable::run, starts -> { entered.countDown(); return outcome; });
                     await(entered);
                     if (t.mode == Mode.WAITER_RETRY && !waiter.cancel(false)) throw new AssertionError("waiter");
                     if (t.reserved == null || !FallbackOwners.blocks(t.plans, t.reserved) || outcome.isDone())

@@ -1,6 +1,7 @@
 package settingdust.async_structure_placer
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -21,6 +22,8 @@ import net.minecraft.world.level.levelgen.structure.StructureStart
 import net.minecraft.world.level.levelgen.structure.placement.RandomSpreadStructurePlacement
 import org.slf4j.LoggerFactory
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executor
+import java.util.function.Function
 
 interface PlanOwner {
     fun aspPlans(): WorldPlans
@@ -89,7 +92,9 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
 
     private val predictedGroups get() = catalog.predicted
     private inner class Catalog {
-        val groups by lazy { analyzeGroups() }
+        private val analysis = lazy { analyzeGroups() }
+        val groups by analysis
+        val ready get() = analysis.isInitialized()
         private val byId by lazy { groups.associateBy { it.id } }
         // Storage already resolved these IDs against the registry, independently of placement.
         private val restored = java.util.concurrent.ConcurrentHashMap<ResourceLocation, Group>()
@@ -244,13 +249,24 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
         return StructureStart.INVALID_START
     }
 
+    private class PreparedStarts(val blocked: Set<ResourceLocation>, val starts: List<StructureStart>)
+
     fun generateStarts(
         chunk: ChunkAccess,
-        vanilla: java.util.function.Function<List<StructureStart>, CompletableFuture<ChunkAccess>>
+        resume: Executor,
+        vanilla: Function<List<StructureStart>, CompletableFuture<ChunkAccess>>
     ): CompletableFuture<ChunkAccess> = lifecycle.track {
         val (owners, snapshot) = synchronized(cache) { cache.beginStarts() to catalog }
         try {
-            prepareStarts(chunk, owners, snapshot).thenCompose(vanilla).whenComplete { _, error ->
+            val prepared = prepareStarts(chunk, owners, snapshot)
+            val publish = Function<PreparedStarts, CompletableFuture<ChunkAccess>> { result ->
+                (chunk as OriginFilter).aspBlockSets(result.blocked)
+                vanilla.apply(result.starts)
+            }
+            // A completed future runs inline. A pending one must return to the host scheduler.
+            val stage = if (prepared.isDone) prepared.thenCompose(publish)
+                else prepared.thenComposeAsync(publish, resume)
+            stage.whenComplete { _, error ->
                 owners.finish(error == null)
             }
         } catch (error: Throwable) {
@@ -261,10 +277,12 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
 
     private fun prepareStarts(
         chunk: ChunkAccess, owners: PlanCache<Key, PlanResult>.Starts, snapshot: Catalog
-    ): CompletableFuture<List<StructureStart>> {
+    ): CompletableFuture<PreparedStarts> {
         val pos = chunk.pos
         val existing = chunk.allStarts.values.filter { it.isValid }.map { it.structure }.toSet()
-        return cache.scope.future(queries) {
+        // Never initialize the catalog or wait for its lazy lock on a generation worker.
+        val mode = if (snapshot.ready) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT
+        return cache.scope.future(queries, start = mode) {
             val results = snapshot.atOrigin(storage.savedSetsAt(pos)).mapNotNull { group ->
                 if (group.set.structures().any { it.structure().value() in existing }) return@mapNotNull null
                 val extended = group.requiresExtendedReferences && group.placement != null && origins.contains(group.placement, pos)
@@ -279,7 +297,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
                     val plan = if (group.canPredict && !group.requiresExtendedReferences && group.placement != null &&
                         origins.contains(group.placement, pos)) owners.take(key) else cache.claim(key)
                     if (plan == null) return@mapNotNull null
-                    async {
+                    async(start = CoroutineStart.UNDISPATCHED) {
                         try {
                             plan.await()
                         } catch (_: Exception) {
@@ -291,8 +309,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             }.awaitAll()
             // Unknown origins block vanilla fallback without creating a cache entry for every chunk.
             val blocked = storage.unidentifiedSets() + results.mapNotNull { it.blockedSet }
-            (chunk as OriginFilter).aspBlockSets(blocked)
-            results.map { it.start }
+            PreparedStarts(blocked, results.map { it.start })
         }
     }
 

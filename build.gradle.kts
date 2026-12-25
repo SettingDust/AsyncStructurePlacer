@@ -38,10 +38,13 @@ cloche {
                 modRuntimeOnly("maven.modrinth:structure-layout-optimizer:1.0.13+1.21.1-fabric")
                 // Resourceful Config shares the version number across loaders.
                 modRuntimeOnly("maven.modrinth:resourceful-config:dQh99ERC")
+                val notation = "maven.modrinth:c2me-fabric:0.4.0-alpha.0.30+1.21.1"
+                val bundle = configurations.detachedConfiguration(dependencyHandler.create(notation))
+                val modules = zipTree(provider { bundle.singleFile }).matching { include("META-INF/jars/*.jar") }
+                // Only javac needs the scheduler signatures. Cloche would also scan the mod’s access widener.
+                val schedulerApi = modules.matching { include("META-INF/jars/c2me-fabric-base-*.jar") }
+                tasks.compileJava { classpath += files(provider { schedulerApi.singleFile }) }
                 if (providers.gradleProperty("testC2me").isPresent) {
-                    val notation = "maven.modrinth:c2me-fabric:0.4.0-alpha.0.30+1.21.1"
-                    val bundle = configurations.detachedConfiguration(dependencyHandler.create(notation))
-                    val modules = zipTree(bundle.singleFile).matching { include("META-INF/jars/*.jar") }
                     modRuntimeOnly(notation)
                     modRuntimeOnly(files(modules.files))
                 }

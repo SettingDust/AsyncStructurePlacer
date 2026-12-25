@@ -17,7 +17,8 @@ abstract class LocalStarts {
     private static CompletableFuture<ChunkAccess> track(WorldGenContext context, ChunkStep step,
             StaticCache2D<GenerationChunkHolder> cache, ChunkAccess chunk, Operation<CompletableFuture<ChunkAccess>> original) {
         var result = original.call(context, step, cache, chunk);
-        test.LocalMansions.observed(chunk.getPos(), result);
+        if (test.RemoteTrial.ENABLED) test.RemoteTrial.observed(chunk.getPos(), result);
+        else LocalMansions.observed(chunk.getPos(), result);
         return result;
     }
 }

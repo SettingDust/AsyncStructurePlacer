@@ -5,6 +5,7 @@ import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
@@ -106,6 +107,19 @@ public final class RemoteTrial {
     private static final class Gate {
         final CompletableFuture<StructureStart> layout = new CompletableFuture<>();
         final CompletableFuture<Void> release = new CompletableFuture<>();
+        final CompletableFuture<Boolean> suspended = new CompletableFuture<>();
+        volatile String installThread;
+    }
+
+    public static void observed(ChunkPos pos, CompletableFuture<?> starts) {
+        var current = gate;
+        if (current != null && ORIGIN.equals(pos)) current.suspended.complete(!starts.isDone());
+    }
+
+    public static void installed(ChunkPos pos, Structure structure) {
+        var current = gate;
+        if (current != null && structure == village && ORIGIN.equals(pos))
+            current.installThread = Thread.currentThread().getName();
     }
 
     public static void generated(StructureStart start) {
@@ -159,12 +173,18 @@ public final class RemoteTrial {
             gate = fresh;
             var center = request(level, ORIGIN, ChunkStatus.STRUCTURE_STARTS);
             var small = await(level, fresh.layout);
-            if (small.getPieces().size() != 1 || center.isDone()) throw new AssertionError("reloaded layout");
+            if (!await(level, fresh.suspended)) throw new AssertionError("origin starts already done");
+            if (small.getPieces().size() != 1 || center.isDone() || fresh.installThread != null)
+                throw new AssertionError("reloaded layout");
 
             (oldFirst ? old : fresh).release.complete(null);
             await(level, oldFirst ? edge : center);
             (oldFirst ? fresh : old).release.complete(null);
             var local = await(level, center).getStartForStructure(village);
+            var worker = FabricLoader.getInstance().isModLoaded("c2me") ? "c2me-worker" : "Worker-Main";
+            if (fresh.installThread == null || !fresh.installThread.startsWith(worker))
+                throw new AssertionError("reload install oldFirst=" + oldFirst + " expected=" + worker
+                        + " thread=" + fresh.installThread);
             var remote = ((LocalView) await(level, edge)).aspStarts().stream()
                     .filter(s -> s.getStructure() == village && ORIGIN.equals(s.getChunkPos())).toList();
             if (local != (oldFirst ? large : small) || generated.get() != 2
@@ -176,8 +196,8 @@ public final class RemoteTrial {
                         || !local.createTag(context, ORIGIN).equals(NbtIo.readCompressed(saved.getFirst(), NbtAccounter.unlimitedHeap())))
                     throw new AssertionError("reload disk layout " + saved);
             }
-            System.out.printf("ASP_REMOTE_RELOAD_OK oldFirst=%s pieces=%d remote=%d%n",
-                    oldFirst, local.getPieces().size(), remote.size());
+            System.out.printf("ASP_REMOTE_RELOAD_OK oldFirst=%s pieces=%d remote=%d installThread=%s%n",
+                    oldFirst, local.getPieces().size(), remote.size(), fresh.installThread);
         } finally {
             gate = null;
             old.release.complete(null);
