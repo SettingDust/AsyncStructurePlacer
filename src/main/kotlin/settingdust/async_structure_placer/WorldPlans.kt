@@ -106,7 +106,9 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
 
     // Only overlapping sets share a decision. Keep vanilla iteration order inside each component.
     private fun components(groups: List<Group>): Map<Group, List<Group>> {
-        val eligible = groups.filter { it.canPredict }
+        val eligible = groups.filter { group ->
+            group.canPredict && group.members.all { it.javaClass == JigsawStructure::class.java && it is JigsawStructureAccess || canSelect(it) }
+        }
         val byMember = mutableMapOf<Structure, MutableList<Group>>()
         for (group in eligible) for (member in group.members) {
             byMember.getOrPut(member) { mutableListOf() }.add(group)
@@ -311,8 +313,7 @@ class WorldPlans(private val level: ServerLevel) : AutoCloseable {
             val structures = members.map { it.structure().value() }
             val jigsaws = structures.filter { it.javaClass == JigsawStructure::class.java && it is JigsawStructureAccess }
             val profiles = try {
-                if (jigsaws.isNotEmpty() && structures.all { s -> jigsaws.any { it === s } || canSelect(s) })
-                    jigsaws.map { it.jigsawProfile(level) } else emptyList()
+                jigsaws.map { it.jigsawProfile(level) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
