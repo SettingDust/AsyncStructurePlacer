@@ -22,17 +22,20 @@ final class MixedSelection {
     private static final ChunkPos TARGET = new ChunkPos(345, 20);
 
     static void pack(Path structure, Path smallSet, int round) throws IOException {
-        boolean hut = round == 19 || round == 20 || round >= 23;
+        boolean shared = round == 23 || round == 24 || round >= 35;
+        boolean custom = round >= 29;
+        boolean hut = round == 19 || round == 20 || shared || custom;
+        Boundary.reject = round == 33 || round == 34;
         if (hut) {
             Files.writeString(structure.resolveSibling("plains_hut.json"), """
-                    {"type":"minecraft:swamp_hut","biomes":"minecraft:plains",
+                    {"type":"%s","biomes":"minecraft:plains",
                      "spawn_overrides":{},"step":"surface_structures"}
-                    """);
+                    """.formatted(custom ? "asp:boundary" : "minecraft:swamp_hut"));
         } else {
             Files.writeString(structure.resolveSibling("reject_mine.json"), """
-                    {"type":"minecraft:mineshaft","biomes":"minecraft:the_end","mineshaft_type":"normal",
+                    {"type":"minecraft:mineshaft","biomes":"%s","mineshaft_type":"normal",
                      "spawn_overrides":{},"step":"underground_structures"}
-                    """);
+                    """.formatted(round >= 25 ? "minecraft:plains" : "minecraft:the_end"));
         }
         if (round == 21 || round == 22) {
             // Keep the set eligible in plains but build no village pieces.
@@ -41,14 +44,15 @@ final class MixedSelection {
             Files.writeString(structure, empty.toString());
         }
         // Seed 0 draws 3 of 8 at ORIGIN, so the first entry is always attempted.
-        String first = round <= 16 ? "village_plains" : hut ? "plains_hut" : "reject_mine";
-        String second = round <= 16 ? "reject_mine" : "village_plains";
-        // In the last pair, vanilla must build the hut before a later set installs the village.
-        Files.writeString(round >= 23 ? smallSet : smallSet.resolveSibling("villages.json"), """
+        boolean villageFirst = round <= 16 || round == 25 || round == 26 || round == 29 || round == 30;
+        String other = hut ? "plains_hut" : "reject_mine";
+        String first = villageFirst ? "village_plains" : other;
+        String second = villageFirst ? other : "village_plains";
+        Files.writeString(shared ? smallSet : smallSet.resolveSibling("villages.json"), """
                 {"placement":{"type":"minecraft:random_spread","spacing":34,"separation":8,"salt":10387312},
                  "structures":[{"structure":"minecraft:%s","weight":7},{"structure":"minecraft:%s","weight":1}]}
                 """.formatted(first, second));
-        if (round >= 23) Files.writeString(smallSet.resolveSibling("villages.json"), """
+        if (shared) Files.writeString(smallSet.resolveSibling("villages.json"), """
                 {"placement":{"type":"minecraft:random_spread","spacing":34,"separation":8,"salt":10387312},
                  "structures":[{"structure":"minecraft:village_plains","weight":1}]}
                 """);
@@ -62,10 +66,17 @@ final class MixedSelection {
         source.getGenerator().createStructures(level.registryAccess(), source.getGeneratorState(),
                 level.structureManager(), vanilla, level.getStructureManager());
         var expected = vanilla.getAllStarts();
-        boolean reaches = round <= 18 || round >= 23;
+        Boundary.calls.set(0);
+        // Unknown-first fallback and unsafe shared sets retain vanilla’s eight-chunk reach.
+        boolean reaches = round <= 18 || (round >= 23 && round <= 26) || round == 29 || round == 30;
         var hut = registry.get(ResourceLocation.withDefaultNamespace("plains_hut"));
-        var winners = round >= 23 ? Set.of(hut, village) : reaches ? Set.of(village)
-                : round <= 20 ? Set.of(hut) : Set.of();
+        var winners = switch ((round - 15) / 2) {
+            case 2, 8 -> Set.of(hut);
+            case 3 -> Set.of();
+            case 4, 10 -> Set.of(hut, village);
+            case 6 -> Set.of(registry.get(ResourceLocation.withDefaultNamespace("reject_mine")));
+            default -> Set.of(village);
+        };
         if (level.getSeed() != 0 || !expected.keySet().equals(winners))
             throw new AssertionError("mixed vanilla round=" + round + " starts=" + expected.keySet());
         if (source.getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.EMPTY, false) != null)
@@ -89,15 +100,27 @@ final class MixedSelection {
                 TARGET.getMaxBlockX(), level.getMaxBuildHeight() - 1, TARGET.getMaxBlockZ()).map(placed::getBlockState)
                 .filter(b -> b.is(Blocks.DIRT_PATH) || b.is(Blocks.COBBLESTONE) || b.is(Blocks.OAK_PLANKS)).count();
         if (markers != (reaches ? 133 : 0)) throw new AssertionError("mixed markers " + markers);
+        if (!originFirst && Boundary.calls.get() != 0) throw new AssertionError("early custom call");
         if (!originFirst && source.getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.EMPTY, false) != null)
             throw new AssertionError("mixed remote request loaded origin");
 
         var origin = originFirst ? early : level.getChunk(ORIGIN.x, ORIGIN.z, ChunkStatus.STRUCTURE_STARTS);
         var actual = origin.getAllStarts();
+        if (Boundary.calls.get() != (round >= 31 ? 1 : 0))
+            throw new AssertionError("custom calls=" + Boundary.calls.get());
+        var filter = (settingdust.async_structure_placer.OriginFilter) origin;
+        var villages = ResourceLocation.withDefaultNamespace("villages");
         boolean exhausted = round == 21 || round == 22;
-        if (((settingdust.async_structure_placer.OriginFilter) origin).aspBlockedSets()
-                .contains(ResourceLocation.withDefaultNamespace("villages")) != exhausted && !reaches)
-            throw new AssertionError("incorrect vanilla handoff " + round);
+        // A remote-first layout is restored at STARTS, so the original set is explicitly blocked.
+        if (filter.aspBlockedSets().contains(villages) != (exhausted || reaches && !originFirst))
+            throw new AssertionError("incorrect set ownership " + round + " " + filter.aspBlockedSets());
+        var delegated = filter.aspVanillaWinners();
+        if (round == 19 || round == 20 || round == 23 || round == 24) {
+            var id = round <= 20 ? villages : ResourceLocation.withDefaultNamespace("strongholds");
+            var entry = delegated.get(id);
+            if (delegated.size() != 1 || entry == null || entry.structure().value() != hut || filter.aspBlockedSets().contains(id))
+                throw new AssertionError("incorrect hut delegation " + round + " " + delegated);
+        } else if (!delegated.isEmpty()) throw new AssertionError("unexpected delegation " + round + " " + delegated);
         if (!actual.keySet().equals(expected.keySet()) || reaches && actual.get(village) != remote.getFirst())
             throw new AssertionError("mixed starts " + actual.keySet());
         expected.forEach((structure, start) -> {

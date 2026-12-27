@@ -185,38 +185,38 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
     }
 
     // Only a missing file permits a fresh layout. Keep read failures distinct from generation misses.
-    suspend fun load(id: ResourceLocation, pos: ChunkPos): PlanResult? {
+    suspend fun load(id: ResourceLocation, pos: ChunkPos): StoredPlan {
         val entries = index.await()
         val origin = Origin(id, pos)
-        if (origin in entries.blocked) return PlanResult(StructureStart.INVALID_START, id)
+        if (origin in entries.blocked) return StoredPlan.Unreadable
         val saved = entries.saved[origin] ?: return if (id in entries.unidentified)
-            PlanResult(StructureStart.INVALID_START, id) else null
-        saved.live?.get()?.let { return PlanResult(it, blockedSet = id) }
+            StoredPlan.Unreadable else StoredPlan.Missing
+        saved.live?.get()?.let { return StoredPlan.Saved(it) }
         val path = saved.path
         return try {
             val tag = withContext(Dispatchers.IO) { NbtIo.readCompressed(path, NbtAccounter.unlimitedHeap()) }
             val start = saved.adopt(decode(tag, pos).indexed())
-            // Vanilla cannot recognize an old start once it leaves the current set.
-            PlanResult(start, blockedSet = id)
+            StoredPlan.Saved(start)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             log.warn("[ASP] Skipping unreadable saved layout dimension={} set={} origin={} path={}",
                 level.dimension().location(), id, pos, path, error)
-            PlanResult(StructureStart.INVALID_START, id)
+            StoredPlan.Unreadable
         }
     }
 
     private val locks = Array(32) { Mutex() }
 
-    // A different catalog can win between computation and publication, even for a cached miss.
-    suspend fun resolve(id: ResourceLocation, pos: ChunkPos, plan: PlanResult, consume: Boolean): PlanResult {
-        val start = plan.start
+    /** Like putIfAbsent, returns the previous state. Missing means this call saved the layout. */
+    suspend fun saveIfAbsent(id: ResourceLocation, pos: ChunkPos, start: StructureStart): StoredPlan {
+        require(start.isValid)
         val origin = Origin(id, pos)
         val entries = index.await()
-        if (!consume || !start.isValid || entries.saved.containsKey(origin)) return load(id, pos) ?: plan
+        if (entries.saved.containsKey(origin)) return load(id, pos)
         return locks[id.hashCode() and 31].withLock {
-            load(id, pos)?.let { return@withLock it }
+            val previous = load(id, pos)
+            if (previous != StoredPlan.Missing) return@withLock previous
             val box = start.boundingBox
             val entry = Entry(origin, box.minX() shr 4, box.minZ() shr 4, box.maxX() shr 4, box.maxZ() shr 4)
             withContext(Dispatchers.IO) {
@@ -228,7 +228,7 @@ internal class PlanStorage(private val level: ServerLevel, scope: CoroutineScope
                 publish(path) { NbtIo.writeCompressed(start.createTag(context, start.chunkPos), it) }
                 entries.add(entry, path, start)
             }
-            plan
+            previous
         }
     }
 

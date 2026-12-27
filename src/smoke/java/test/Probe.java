@@ -285,7 +285,7 @@ public class Probe implements PreLaunchEntrypoint {
                 var history = suite.resolve("history");
                 for (int round = 7; round <= 9; round++) runWorld(round, history);
                 runWorld(10, suite.resolve("round-10"));
-                for (int round = 11; round <= 24; round++) runWorld(round, suite.resolve("round-" + round));
+                for (int round = 11; round <= 36; round++) runWorld(round, suite.resolve("round-" + round));
             }
             // Recovery fixtures copy layouts from earlier rounds.
             try (var paths = Files.walk(suite)) {

@@ -4,6 +4,27 @@ import java.util.*;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.levelgen.structure.placement.*;
+import settingdust.async_structure_placer.CandidateOrigins;
+import settingdust.async_structure_placer.PredictionTargets;
+import settingdust.async_structure_placer.StructureCatalog;
+import settingdust.async_structure_placer.StructureSelector;
+import com.mojang.datafixers.util.Either;
+import com.mojang.datafixers.util.Pair;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.data.worldgen.Pools;
+import net.minecraft.world.level.block.Rotation;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import net.minecraft.world.level.levelgen.structure.Structure;
+import net.minecraft.world.level.levelgen.structure.pools.*;
+import net.minecraft.world.level.levelgen.structure.structures.JigsawStructure;
+import net.minecraft.world.level.levelgen.structure.templatesystem.*;
+import settingdust.async_structure_placer.JigsawStructureAccess;
+import settingdust.async_structure_placer.RangeDiagnostics;
+import settingdust.async_structure_placer.RangeConfidence;
+import settingdust.async_structure_placer.RootBounds;
+import settingdust.async_structure_placer.StructureProfile;
 
 /** Compare candidate enumeration with vanilla, including negative cells and non-grid placements. */
 final class CandidateSurvey {
@@ -14,7 +35,7 @@ final class CandidateSurvey {
         for (var level : server.getAllLevels()) {
             dimensions++;
             var state = level.getChunkSource().getGeneratorState();
-            var candidates = new settingdust.async_structure_placer.CandidateOrigins(state);
+            var candidates = new CandidateOrigins(state);
             int checked = 0;
             for (var holder : state.possibleStructureSets()) {
                 var placement = holder.value().placement();
@@ -70,45 +91,93 @@ final class CandidateSurvey {
             }
         }
         if (dimensions != 3) throw new AssertionError(dimensions);
-        checkIsolation(((settingdust.async_structure_placer.PlanOwner) server.overworld()).aspPlans());
+        checkIsolation(server.overworld());
         System.out.println("ASP_SURVEY_OK");
     }
 
-    private static void checkIsolation(Object plans) {
-        try {
-            var groups = (Map<?, ?>) Probe.read(plans, "getPredictedGroups");
-            if (groups.containsKey(net.minecraft.resources.ResourceLocation.withDefaultNamespace("woodland_mansions")))
-                throw new AssertionError("mansion prediction");
-            var healthy = groups.values().iterator().next();
-            var constructor = healthy.getClass().getDeclaredConstructors()[0];
-            constructor.setAccessible(true);
-            var rank = plans.getClass().getDeclaredMethod("rankedTargets", ChunkPos.class, Collection.class);
-            rank.setAccessible(true);
-            var center = new ChunkPos(-3, 7);
-            var expected = new ArrayList<>();
-            ((Iterator<?>) rank.invoke(plans, center, List.of(healthy))).forEachRemaining(expected::add);
-            if (expected.isEmpty()) throw new AssertionError("empty control");
-            int[] checks = {0};
-            var broken = new RandomSpreadStructurePlacement(16, 4, RandomSpreadType.LINEAR, 42) {
-                RuntimeException failure = new IllegalStateException("injected placement failure");
-                @Override protected boolean isPlacementChunk(net.minecraft.world.level.chunk.ChunkGeneratorStructureState s, int x, int z) {
-                    if (++checks[0] == 3) throw failure;
-                    return true;
-                }
-            };
-            var failed = constructor.newInstance(net.minecraft.resources.ResourceLocation.withDefaultNamespace("broken"),
-                    Probe.read(healthy, "getSet"), broken, List.of(), true);
-            var actual = new ArrayList<>();
-            ((Iterator<?>) rank.invoke(plans, center, List.of(failed, healthy))).forEachRemaining(actual::add);
-            if (checks[0] != 3 || !actual.equals(expected)) throw new AssertionError("prediction isolation");
-            checks[0] = 0;
-            broken.failure = new java.util.concurrent.CancellationException();
-            try {
-                rank.invoke(plans, center, List.of(healthy, failed));
-                throw new AssertionError("swallowed cancellation");
-            } catch (java.lang.reflect.InvocationTargetException e) {
-                if (e.getCause() != broken.failure) throw e;
+    private static StructureProfile checkRoots(net.minecraft.server.level.ServerLevel level) {
+        var projection = StructureTemplatePool.Projection.RIGID;
+        var custom = new SinglePoolElement(Either.right(new StructureTemplate()),
+                Holder.direct(new StructureProcessorList(List.of())), projection, Optional.empty()) {
+            @Override public BoundingBox getBoundingBox(StructureTemplateManager manager, BlockPos pos, Rotation rotation) {
+                return new BoundingBox(0, 0, 0, 4, 4, 4);
             }
-        } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+        };
+        var composite = new ListPoolElement(List.of(custom), projection);
+        var direct = profile(level, custom);
+        var nested = profile(level, composite);
+        if (!direct.getEstimated() || !nested.getEstimated() || direct.getRoot().getExtent() != 48
+                || nested.getRoot().getExtent() != 4) throw new AssertionError(List.of(direct, nested));
+        return nested;
+    }
+
+    private static StructureProfile profile(net.minecraft.server.level.ServerLevel level, StructurePoolElement element) {
+        var fallback = level.registryAccess().registryOrThrow(Registries.TEMPLATE_POOL).getHolderOrThrow(Pools.EMPTY);
+        var pool = new StructureTemplatePool(fallback, List.of(Pair.of(element, 1)));
+        var village = level.registryAccess().registryOrThrow(Registries.STRUCTURE)
+                .get(net.minecraft.resources.ResourceLocation.withDefaultNamespace("village_plains"));
+        var settings = new Structure.StructureSettings(village.biomes());
+        Structure structure = new JigsawStructure(settings, Holder.direct(pool), 1,
+                ((JigsawStructureAccess) village).aspStartHeight(), false);
+        return StructureProfile.Companion.analyze(level, structure, (JigsawStructureAccess) structure);
+    }
+
+    private static void checkDiagnostics(net.minecraft.server.level.ServerLevel level, StructureCatalog.Group healthy) {
+        var messages = new java.util.concurrent.ConcurrentLinkedQueue<String>();
+        var id = healthy.getId();
+        var dimension = level.dimension().location();
+        var warnings = new RangeDiagnostics(dimension, (message, error) -> messages.add(message));
+        var root = new RootBounds(0, 0);
+        var known = new StructureProfile(24, 256, root, 12, false);
+        var estimate = checkRoots(level);
+        var group = new StructureCatalog.Group(id, healthy.getSet(), healthy.getPlacement(), List.of(known, estimate), true, warnings);
+        var saved = new StructureCatalog.Group(id, healthy.getSet(), null, List.of(), false, warnings);
+        if (group.getConfidence() != RangeConfidence.ESTIMATED || group.getRadius() != 17
+                || saved.getConfidence() != RangeConfidence.UNKNOWN || saved.getRequiresExtendedReferences()
+                || new StructureCatalog.Group(id, healthy.getSet(), healthy.getPlacement(), List.of(known), true, warnings)
+                    .getConfidence() != RangeConfidence.KNOWN) throw new AssertionError("range confidence");
+        java.util.stream.IntStream.range(0, 64).parallel().forEach(i -> group.unresolved());
+        if (messages.size() != 1 || !messages.peek().contains("dimension=" + dimension + " set=" + id + " reason=UNRESOLVED")
+                || !messages.peek().contains("radiusChunks=17")) throw new AssertionError(messages);
+        for (int i = 0; i < 2; i++) warnings.warn(id.toString(), RangeDiagnostics.Reason.ANALYSIS_FAILED, null, null);
+        warnings.warn("test:other", RangeDiagnostics.Reason.UNRESOLVED, 17, null);
+        new RangeDiagnostics(dimension, (message, error) -> messages.add(message))
+                .warn(id.toString(), RangeDiagnostics.Reason.UNRESOLVED, 17, null);
+        if (messages.size() != 4) throw new AssertionError(messages);
+        System.out.println("ASP_DIAGNOSTICS_OK");
+    }
+
+    private static void checkIsolation(net.minecraft.server.level.ServerLevel level) {
+        var groups = new StructureCatalog(level, new StructureSelector(level)).getPredicted();
+        var policy = new PredictionTargets(new CandidateOrigins(level.getChunkSource().getGeneratorState()),
+                level.dimension().location());
+        if (groups.containsKey(net.minecraft.resources.ResourceLocation.withDefaultNamespace("woodland_mansions")))
+            throw new AssertionError("mansion prediction");
+        var healthy = groups.values().iterator().next();
+        checkDiagnostics(level, healthy);
+        var players = Set.of(new ChunkPos(-3, 7));
+        var expected = List.copyOf(policy.select(players, List.of(healthy)));
+        if (expected.isEmpty()) throw new AssertionError("empty control");
+        int[] checks = {0};
+        var broken = new RandomSpreadStructurePlacement(16, 4, RandomSpreadType.LINEAR, 42) {
+            RuntimeException failure = new IllegalStateException("injected placement failure");
+            @Override protected boolean isPlacementChunk(net.minecraft.world.level.chunk.ChunkGeneratorStructureState s, int x, int z) {
+                if (++checks[0] == 3) throw failure;
+                return true;
+            }
+        };
+        var failed = new StructureCatalog.Group(net.minecraft.resources.ResourceLocation.withDefaultNamespace("broken"),
+                healthy.getSet(), broken, List.of(new StructureProfile(0, 0, new RootBounds(0, 0), 0, false)),
+                true, new RangeDiagnostics(level.dimension().location(), (message, error) -> { throw new AssertionError(message); }));
+        var actual = List.copyOf(policy.select(players, List.of(failed, healthy)));
+        if (checks[0] != 3 || !actual.equals(expected)) throw new AssertionError("prediction isolation");
+        checks[0] = 0;
+        broken.failure = new java.util.concurrent.CancellationException();
+        try {
+            policy.select(players, List.of(healthy, failed));
+            throw new AssertionError("swallowed cancellation");
+        } catch (java.util.concurrent.CancellationException e) {
+            if (e != broken.failure) throw e;
+        }
     }
 }

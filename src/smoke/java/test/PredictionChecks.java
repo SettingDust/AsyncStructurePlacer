@@ -165,12 +165,12 @@ public final class PredictionChecks {
                 }
                 var queue = targets(planner, players);
                 if (queue.size() > 64 || queue.size() < count) throw new AssertionError("budget: " + queue.size());
-                var first = new HashSet<ChunkPos>();
+                var first = new ArrayList<ChunkPos>();
                 for (var key : queue) {
                     first.add((ChunkPos) Probe.read(key, "getPos"));
                     if (first.size() == count) break;
                 }
-                if (!first.equals(players)) throw new AssertionError("unfair first round: " + first);
+                if (!first.equals(List.copyOf(players))) throw new AssertionError("unfair first round: " + first);
             }
             var nearby = new LinkedHashSet<>(players.stream().limit(4).toList());
             var first = nearby.iterator().next();

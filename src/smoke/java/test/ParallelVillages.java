@@ -30,7 +30,10 @@ public final class ParallelVillages {
 
         Gate(ChunkPos pos) { this.pos = pos; }
 
-        StructureStart result() { return ((PlanResult) prediction.getCompleted()).getStart(); }
+        StructureStart result() {
+            if (prediction.getCompleted() instanceof StartAction.Install install) return install.getStart();
+            throw new AssertionError("expected a complete village layout");
+        }
     }
 
     private ParallelVillages(ResourceLocation id, ChunkPos a, ChunkPos b) {
